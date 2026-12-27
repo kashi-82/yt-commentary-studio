@@ -11,6 +11,8 @@ htmlcov/
 
 data/uploads/
 data/jobs/
+data/previews/
+data/edge_voices.cache.json
 data/models/*
 !data/models/.gitkeep
 exports/*

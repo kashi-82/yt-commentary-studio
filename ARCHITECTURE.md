@@ -57,8 +57,8 @@ Prompts forbid flat literal translation. Urdu, Hindi, Arabic, and the other targ
 
 | Engine | Role |
 | --- | --- |
-| `kokoro-onnx` | Default for English, Hindi, Spanish, French, Portuguese |
-| `edge-tts` | Default for Urdu, Arabic, German; neural option for every language |
+| `kokoro-onnx` | All 54 Kokoro-82M voices; default where a Kokoro language pack exists |
+| `edge-tts` | Full neural catalog (100+ locales) with 🔥 / ⭐ premium badges and 1-click preview |
 | `clone` | Interface reserved for XTTS-v2 / Chatterbox |
 | `fallback` | Offline procedural voice so tests and air-gapped machines can still render |
 

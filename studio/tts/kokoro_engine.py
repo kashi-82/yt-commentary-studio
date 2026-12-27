@@ -10,7 +10,7 @@ import soundfile as sf
 from studio.config import settings
 from studio.tts.base import SynthesisResult
 from studio.tts.timing import estimate_word_timings
-from studio.voices import LANGUAGES
+from studio.voices import kokoro_lang_for_voice, language_info
 from studio.vram import vram_manager
 
 
@@ -25,8 +25,9 @@ class KokoroEngine:
         return settings.kokoro_model.exists() and settings.kokoro_voices.exists()
 
     def supports(self, language: str, voice: str) -> bool:
-        meta = LANGUAGES.get(language) or {}
-        return bool(meta.get("kokoro_lang"))
+        if voice and voice[:1].lower() in {"a", "b", "e", "f", "h", "i", "j", "p", "z"} and "_" in voice:
+            return True
+        return bool(language_info(language).get("kokoro_lang"))
 
     def synthesize(
         self,
@@ -38,7 +39,7 @@ class KokoroEngine:
         speed: float = 1.0,
     ) -> SynthesisResult:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        lang = (LANGUAGES.get(language) or {}).get("kokoro_lang") or "en-us"
+        lang = kokoro_lang_for_voice(voice, language)
 
         def _load():
             from kokoro_onnx import Kokoro

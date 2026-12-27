@@ -1,4 +1,10 @@
-const state = { catalog: null, jobId: null, source: null };
+const state = {
+  catalog: null,
+  jobId: null,
+  source: null,
+  selected: { "en-US": true, "ur-PK": true },
+  voices: {},
+};
 
 async function boot() {
   const [health, catalog] = await Promise.all([
@@ -9,6 +15,7 @@ async function boot() {
   renderHealth(health);
   renderLanguages(catalog);
   bindForm();
+  bindCatalogTools();
   await restoreJobs();
 }
 
@@ -70,21 +77,181 @@ function renderHealth(health) {
   `;
 }
 
+function bindCatalogTools() {
+  ["voiceSearch", "engineFilter", "genderFilter", "pinnedOnly", "topOnly"].forEach((id) => {
+    document.getElementById(id).addEventListener("input", () => renderLanguages(state.catalog));
+    document.getElementById(id).addEventListener("change", () => renderLanguages(state.catalog));
+  });
+}
+
+function catalogFilters() {
+  return {
+    query: (document.getElementById("voiceSearch").value || "").trim().toLowerCase(),
+    engine: document.getElementById("engineFilter").value,
+    gender: document.getElementById("genderFilter").value,
+    pinnedOnly: document.getElementById("pinnedOnly").checked,
+    topOnly: document.getElementById("topOnly").checked,
+  };
+}
+
+function voiceMatches(voice, filters) {
+  if (filters.engine && voice.engine !== filters.engine) return false;
+  if (filters.gender && voice.gender !== filters.gender) return false;
+  if (filters.topOnly && voice.tier !== "ultra" && voice.tier !== "recommended") return false;
+  if (!filters.query) return true;
+  const hay = [voice.label, voice.display_label, voice.voice, voice.engine, voice.gender, voice.locale, voice.country, voice.language_name, voice.tier, voice.badge]
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(filters.query);
+}
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function languageMatches(lang, voices, filters) {
+  if (filters.pinnedOnly && !lang.pinned) return false;
+  const langHay = [lang.code, lang.iso, lang.label, lang.language_name, lang.country].join(" ").toLowerCase();
+  const narrowed = Boolean(filters.engine || filters.gender || filters.topOnly);
+  if (filters.query && langHay.includes(filters.query)) return narrowed ? voices.length > 0 : true;
+  if (filters.query || narrowed) return voices.length > 0;
+  return true;
+}
+
 function renderLanguages(catalog) {
+  const filters = catalogFilters();
+  const counts = catalog.counts || {};
+  document.getElementById("catalogStats").textContent =
+    `${counts.languages || catalog.languages.length} languages · ${counts.voices || 0} voices · ${counts.kokoro || 0} Kokoro · ${counts.edge || 0} Edge`;
+
+  const pinnedRoot = document.getElementById("pinnedRow");
+  pinnedRoot.innerHTML = "";
+  (catalog.pinned || []).forEach((code) => {
+    const lang = catalog.languages.find((item) => item.code === code);
+    if (!lang) return;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `pin-chip${state.selected[code] ? " active" : ""}`;
+    chip.textContent = lang.language_name || lang.label;
+    chip.addEventListener("click", () => {
+      state.selected[code] = !state.selected[code];
+      if (!state.selected[code]) delete state.selected[code];
+      renderLanguages(catalog);
+    });
+    pinnedRoot.appendChild(chip);
+  });
+
   const root = document.getElementById("langGrid");
   root.innerHTML = "";
   catalog.languages.forEach((lang) => {
-    const card = document.createElement("div");
-    card.className = "lang-card";
-    const voices = catalog.voices[lang.code] || [];
-    card.innerHTML = `
-      <label class="check"><input type="checkbox" name="lang" value="${lang.code}" ${lang.code === "en" || lang.code === "ur" ? "checked" : ""}/> ${lang.label}</label>
-      <select data-voice-for="${lang.code}">
-        ${voices.map((v) => `<option value="${v.id}">${v.label}</option>`).join("")}
-      </select>
+    const voices = (catalog.voices[lang.code] || []).filter((voice) => voiceMatches(voice, filters));
+    if (!languageMatches(lang, voices, filters) && !state.selected[lang.code]) return;
+    const row = document.createElement("label");
+    row.className = "lang-row";
+    row.innerHTML = `
+      <span><input type="checkbox" name="lang" value="${escapeHtml(lang.code)}" ${state.selected[lang.code] ? "checked" : ""}/> ${escapeHtml(lang.label)}</span>
+      <small>${(catalog.voices[lang.code] || []).length} voices${lang.rtl ? " · RTL" : ""}</small>
     `;
-    root.appendChild(card);
+    row.querySelector("input").addEventListener("change", (event) => {
+      if (event.target.checked) state.selected[lang.code] = true;
+      else delete state.selected[lang.code];
+      renderSelectedVoices(catalog);
+      renderLanguages(catalog);
+    });
+    root.appendChild(row);
   });
+  renderSelectedVoices(catalog);
+}
+
+function groupedVoiceOptions(voices) {
+  const groups = [
+    ["ultra", "🔥 Top Realistic & Premium"],
+    ["recommended", "⭐ Top Pick"],
+    ["standard", "All Voices"],
+  ];
+  return groups.map(([tier, title]) => {
+    const items = voices.filter((voice) => voice.tier === tier);
+    if (!items.length) return "";
+    return `<optgroup label="${escapeHtml(title)}">${items.map((voice) => `<option value="${escapeHtml(voice.id)}">${escapeHtml(voice.display_label || voice.label)}</option>`).join("")}</optgroup>`;
+  }).join("");
+}
+
+function renderSelectedVoices(catalog) {
+  const root = document.getElementById("selectedVoices");
+  const filters = catalogFilters();
+  const selected = Object.keys(state.selected);
+  if (!selected.length) {
+    root.innerHTML = `<p class="empty">Select at least one language to choose and preview a voice.</p>`;
+    return;
+  }
+  root.innerHTML = selected.map((code) => {
+    const lang = catalog.languages.find((item) => item.code === code) || { label: code };
+    let voices = catalog.voices[code] || [];
+    if (filters.topOnly) voices = voices.filter((voice) => voice.tier === "ultra" || voice.tier === "recommended");
+    if (filters.engine) voices = voices.filter((voice) => voice.engine === filters.engine);
+    if (filters.gender) voices = voices.filter((voice) => voice.gender === filters.gender);
+    const current = state.voices[code] && voices.some((voice) => voice.id === state.voices[code]) ? state.voices[code] : (voices[0] && voices[0].id);
+    if (current) state.voices[code] = current;
+    const selectedVoice = voices.find((voice) => voice.id === current);
+    const tierNote = selectedVoice?.badge
+      ? `${selectedVoice.badge} ${selectedVoice.tier === "ultra" ? "Ultra-Realistic" : "Top Pick"}`
+      : "Standard voice";
+    const options = voices.length
+      ? groupedVoiceOptions(voices)
+      : `<option value="">No matching voices</option>`;
+    return `
+      <article class="voice-card">
+        <header><strong>${escapeHtml(lang.label)}</strong><span class="voice-tier">${escapeHtml(tierNote)}</span></header>
+        <p class="legend">🔥 Ultra-Realistic · ⭐ Top Pick</p>
+        <div class="voice-actions">
+          <select data-voice-for="${escapeHtml(code)}">${options}</select>
+          <button type="button" class="preview-btn" data-preview-for="${escapeHtml(code)}" ${current ? "" : "disabled"}>Preview</button>
+        </div>
+      </article>
+    `;
+  }).join("");
+  root.querySelectorAll("select[data-voice-for]").forEach((select) => {
+    select.value = state.voices[select.dataset.voiceFor] || select.value;
+    select.addEventListener("change", () => {
+      state.voices[select.dataset.voiceFor] = select.value;
+      renderSelectedVoices(catalog);
+    });
+  });
+  root.querySelectorAll("button[data-preview-for]").forEach((button) => {
+    button.addEventListener("click", () => previewVoice(button.dataset.previewFor, button));
+  });
+}
+
+async function previewVoice(language, button) {
+  const voiceId = state.voices[language];
+  if (!voiceId) return;
+  button.disabled = true;
+  button.textContent = "Playing…";
+  try {
+    const response = await fetch("/api/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language, voice_id: voiceId }),
+    });
+    if (!response.ok) {
+      const err = await response.json().catch(() => ({ detail: "Preview failed" }));
+      throw new Error(err.detail || "Preview failed");
+    }
+    const blob = await response.blob();
+    const audio = document.getElementById("previewAudio");
+    audio.hidden = false;
+    audio.src = URL.createObjectURL(blob);
+    await audio.play();
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Preview";
+  }
 }
 
 function bindForm() {
@@ -108,14 +275,14 @@ async function onSubmit(event) {
   event.preventDefault();
   const video = document.getElementById("video").files[0];
   if (!video) return;
-  const languages = [...document.querySelectorAll("input[name=lang]:checked")].map((el) => el.value);
+  const languages = Object.keys(state.selected);
   if (!languages.length) {
     alert("Pick at least one language.");
     return;
   }
   const voices = {};
   languages.forEach((code) => {
-    voices[code] = document.querySelector(`select[data-voice-for="${code}"]`).value;
+    voices[code] = state.voices[code] || document.querySelector(`select[data-voice-for="${code}"]`)?.value;
   });
   const options = {
     output_format: document.querySelector("input[name=format]:checked").value,

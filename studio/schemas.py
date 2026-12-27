@@ -73,6 +73,12 @@ class ScriptPackage(BaseModel):
     cues: list[EditCue] = Field(default_factory=list)
 
 
+class PreviewRequest(BaseModel):
+    language: str = "en-US"
+    voice_id: str
+    text: str | None = None
+
+
 class JobOptions(BaseModel):
     output_format: OutputFormat = "both"
     languages: list[str] = Field(default_factory=lambda: ["en"])

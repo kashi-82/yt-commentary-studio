@@ -19,7 +19,7 @@ This Phase 1 MVP is built for:
 1. Upload a local source video.
 2. Transcribe speech, detect scene cuts, and optionally strip original narration with Demucs while keeping ambience.
 3. Summarize keyframes with Ollama `qwen2.5vl:3b` and write culturally adapted commentary plus an edit decision list with `qwen2.5:7b`.
-4. Speak the script with **Kokoro-82M** (fast local) or **Edge neural voices** (Urdu, Arabic, German, and 100+ languages).
+4. Speak the script with **all 54 Kokoro-82M voices** or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown marks 🔥 Ultra-Realistic and ⭐ Top Pick voices first, and **Preview** auditions the selected voice.
 5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, ducked ambience, and ASS captions.
 6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, and `script.txt`.
 
@@ -44,10 +44,18 @@ The setup script creates `.venv`, installs dependencies, pulls `qwen2.5vl:3b` an
 
 ## Voice routing
 
+The studio ships an offline Edge snapshot plus a live refresh path. `/api/catalog` and `/api/voices` list every language and voice, including `tier` (`ultra` / `recommended` / `standard`) and `badge` (`🔥` / `⭐` / empty).
+
+| Badge | Meaning | Examples |
+| --- | --- | --- |
+| 🔥 Ultra-Realistic | Flagship / multilingual / highest-rated local voices | Andrew, Ava, Brian, Emma Multilingual, Steffan, Christopher, Kokoro Heart / Bella / Michael / George / Emma |
+| ⭐ Top Pick | Best neural narration voice for a major language | Asad, Uzma, Madhur, Swara, Hamed, Jenny, Guy, Aria |
+| *(none)* | Remaining catalog voices | Other Kokoro and Edge neural voices |
+
 | Language | Default engine | Why |
 | --- | --- | --- |
-| English, Hindi, Spanish, French, Portuguese | Kokoro-82M | Fast, local, ~300 MB |
-| Urdu, Arabic, German | Edge neural | Best free quality for these languages |
+| English, Hindi, Spanish, French, Portuguese, Japanese, Chinese, Italian | Kokoro-82M when weights are installed | Fast, local, ~300 MB |
+| Urdu, Arabic, German, Turkish, and other Edge-only locales | Edge neural | Best free quality for these languages |
 | Any language if Kokoro weights are missing | Edge, then offline fallback | Pipeline still finishes |
 
 Voice cloning (`XTTS-v2` / Chatterbox) is a reserved plug-in slot. Phase 1 keeps it disabled.

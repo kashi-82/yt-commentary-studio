@@ -39,7 +39,29 @@
 
           <fieldset>
             <legend>Languages and voices</legend>
-            <div class="lang-grid" id="langGrid"></div>
+            <p class="catalog-stats" id="catalogStats">Loading full voice catalog…</p>
+            <div class="catalog-tools">
+              <input type="search" id="voiceSearch" placeholder="Search language, country, voice, gender, or engine" />
+              <select id="engineFilter">
+                <option value="">All engines</option>
+                <option value="kokoro">Kokoro</option>
+                <option value="edge">Edge</option>
+              </select>
+              <select id="genderFilter">
+                <option value="">Any gender</option>
+                <option value="Female">Female</option>
+                <option value="Male">Male</option>
+              </select>
+            </div>
+            <div class="filter-pills">
+              <label class="check"><input type="checkbox" id="pinnedOnly" /> Pinned languages</label>
+              <label class="check pill"><input type="checkbox" id="topOnly" /> Top Realistic Only</label>
+            </div>
+            <p class="legend" id="voiceLegend">🔥 Ultra-Realistic · ⭐ Top Pick</p>
+            <div class="pinned-row" id="pinnedRow"></div>
+            <div class="lang-list" id="langGrid"></div>
+            <div class="selected-voices" id="selectedVoices"></div>
+            <audio id="previewAudio" controls hidden></audio>
           </fieldset>
 
           <div class="row">

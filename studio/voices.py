@@ -1,125 +1,345 @@
-"""Language and voice presets for the dual TTS router."""
+"""Full Kokoro-82M + Edge neural voice catalog with offline snapshot and live refresh."""
 
 from __future__ import annotations
 
+import json
+import threading
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
+from studio.config import settings
 
-LANGUAGES: dict[str, dict[str, Any]] = {
-    "en": {
-        "label": "English",
-        "rtl": False,
-        "kokoro_lang": "en-us",
-        "default_engine": "kokoro",
-        "caption_font": "Noto Sans",
-    },
-    "ur": {
-        "label": "Urdu",
-        "rtl": True,
-        "kokoro_lang": None,
-        "default_engine": "edge",
-        "caption_font": "Noto Nastaliq Urdu",
-    },
-    "hi": {
-        "label": "Hindi",
-        "rtl": False,
-        "kokoro_lang": "hi",
-        "default_engine": "kokoro",
-        "caption_font": "Noto Sans",
-    },
-    "es": {
-        "label": "Spanish",
-        "rtl": False,
-        "kokoro_lang": "es",
-        "default_engine": "kokoro",
-        "caption_font": "Noto Sans",
-    },
-    "ar": {
-        "label": "Arabic",
-        "rtl": True,
-        "kokoro_lang": None,
-        "default_engine": "edge",
-        "caption_font": "Noto Naskh Arabic",
-    },
-    "fr": {
-        "label": "French",
-        "rtl": False,
-        "kokoro_lang": "fr-fr",
-        "default_engine": "kokoro",
-        "caption_font": "Noto Sans",
-    },
-    "de": {
-        "label": "German",
-        "rtl": False,
-        "kokoro_lang": None,
-        "default_engine": "edge",
-        "caption_font": "Noto Sans",
-    },
-    "pt": {
-        "label": "Portuguese",
-        "rtl": False,
-        "kokoro_lang": "pt-br",
-        "default_engine": "kokoro",
-        "caption_font": "Noto Sans",
-    },
+SNAPSHOT_PATH = Path(__file__).resolve().parent / "data" / "edge_voices.json"
+LIVE_CACHE_PATH = settings.data_dir / "edge_voices.cache.json"
+
+PINNED_LOCALES = [
+    "en-US",
+    "ur-PK",
+    "hi-IN",
+    "es-ES",
+    "ar-SA",
+    "fr-FR",
+    "de-DE",
+    "pt-BR",
+    "tr-TR",
+    "id-ID",
+    "ru-RU",
+    "ja-JP",
+    "ko-KR",
+    "it-IT",
+    "zh-CN",
+]
+
+ISO_DEFAULT_LOCALE = {
+    "en": "en-US",
+    "ur": "ur-PK",
+    "hi": "hi-IN",
+    "es": "es-ES",
+    "ar": "ar-SA",
+    "fr": "fr-FR",
+    "de": "de-DE",
+    "pt": "pt-BR",
+    "tr": "tr-TR",
+    "id": "id-ID",
+    "ru": "ru-RU",
+    "ja": "ja-JP",
+    "ko": "ko-KR",
+    "it": "it-IT",
+    "zh": "zh-CN",
+    "fa": "fa-IR",
+    "he": "he-IL",
+    "ps": "ps-AF",
 }
 
+# Kokoro-82M v1.0 — all 54 voices.
+KOKORO_VOICES: list[dict[str, str]] = [
+    {"voice": "af_heart", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Heart"},
+    {"voice": "af_alloy", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Alloy"},
+    {"voice": "af_aoede", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Aoede"},
+    {"voice": "af_bella", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Bella"},
+    {"voice": "af_jessica", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Jessica"},
+    {"voice": "af_kore", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Kore"},
+    {"voice": "af_nicole", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Nicole"},
+    {"voice": "af_nova", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Nova"},
+    {"voice": "af_river", "iso": "en", "locale": "en-US", "gender": "Female", "label": "River"},
+    {"voice": "af_sarah", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Sarah"},
+    {"voice": "af_sky", "iso": "en", "locale": "en-US", "gender": "Female", "label": "Sky"},
+    {"voice": "am_adam", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Adam"},
+    {"voice": "am_echo", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Echo"},
+    {"voice": "am_eric", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Eric"},
+    {"voice": "am_fenrir", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Fenrir"},
+    {"voice": "am_liam", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Liam"},
+    {"voice": "am_michael", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Michael"},
+    {"voice": "am_onyx", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Onyx"},
+    {"voice": "am_puck", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Puck"},
+    {"voice": "am_santa", "iso": "en", "locale": "en-US", "gender": "Male", "label": "Santa"},
+    {"voice": "bf_alice", "iso": "en", "locale": "en-GB", "gender": "Female", "label": "Alice"},
+    {"voice": "bf_emma", "iso": "en", "locale": "en-GB", "gender": "Female", "label": "Emma"},
+    {"voice": "bf_isabella", "iso": "en", "locale": "en-GB", "gender": "Female", "label": "Isabella"},
+    {"voice": "bf_lily", "iso": "en", "locale": "en-GB", "gender": "Female", "label": "Lily"},
+    {"voice": "bm_daniel", "iso": "en", "locale": "en-GB", "gender": "Male", "label": "Daniel"},
+    {"voice": "bm_fable", "iso": "en", "locale": "en-GB", "gender": "Male", "label": "Fable"},
+    {"voice": "bm_george", "iso": "en", "locale": "en-GB", "gender": "Male", "label": "George"},
+    {"voice": "bm_lewis", "iso": "en", "locale": "en-GB", "gender": "Male", "label": "Lewis"},
+    {"voice": "jf_alpha", "iso": "ja", "locale": "ja-JP", "gender": "Female", "label": "Alpha"},
+    {"voice": "jf_gongitsune", "iso": "ja", "locale": "ja-JP", "gender": "Female", "label": "Gongitsune"},
+    {"voice": "jf_nezumi", "iso": "ja", "locale": "ja-JP", "gender": "Female", "label": "Nezumi"},
+    {"voice": "jf_tebukuro", "iso": "ja", "locale": "ja-JP", "gender": "Female", "label": "Tebukuro"},
+    {"voice": "jm_kumo", "iso": "ja", "locale": "ja-JP", "gender": "Male", "label": "Kumo"},
+    {"voice": "zf_xiaobei", "iso": "zh", "locale": "zh-CN", "gender": "Female", "label": "Xiaobei"},
+    {"voice": "zf_xiaoni", "iso": "zh", "locale": "zh-CN", "gender": "Female", "label": "Xiaoni"},
+    {"voice": "zf_xiaoxiao", "iso": "zh", "locale": "zh-CN", "gender": "Female", "label": "Xiaoxiao"},
+    {"voice": "zf_xiaoyi", "iso": "zh", "locale": "zh-CN", "gender": "Female", "label": "Xiaoyi"},
+    {"voice": "zm_yunjian", "iso": "zh", "locale": "zh-CN", "gender": "Male", "label": "Yunjian"},
+    {"voice": "zm_yunxi", "iso": "zh", "locale": "zh-CN", "gender": "Male", "label": "Yunxi"},
+    {"voice": "zm_yunxia", "iso": "zh", "locale": "zh-CN", "gender": "Male", "label": "Yunxia"},
+    {"voice": "zm_yunyang", "iso": "zh", "locale": "zh-CN", "gender": "Male", "label": "Yunyang"},
+    {"voice": "ef_dora", "iso": "es", "locale": "es-ES", "gender": "Female", "label": "Dora"},
+    {"voice": "em_alex", "iso": "es", "locale": "es-ES", "gender": "Male", "label": "Alex"},
+    {"voice": "em_santa", "iso": "es", "locale": "es-ES", "gender": "Male", "label": "Santa"},
+    {"voice": "ff_siwis", "iso": "fr", "locale": "fr-FR", "gender": "Female", "label": "Siwis"},
+    {"voice": "hf_alpha", "iso": "hi", "locale": "hi-IN", "gender": "Female", "label": "Alpha"},
+    {"voice": "hf_beta", "iso": "hi", "locale": "hi-IN", "gender": "Female", "label": "Beta"},
+    {"voice": "hm_omega", "iso": "hi", "locale": "hi-IN", "gender": "Male", "label": "Omega"},
+    {"voice": "hm_psi", "iso": "hi", "locale": "hi-IN", "gender": "Male", "label": "Psi"},
+    {"voice": "if_sara", "iso": "it", "locale": "it-IT", "gender": "Female", "label": "Sara"},
+    {"voice": "im_nicola", "iso": "it", "locale": "it-IT", "gender": "Male", "label": "Nicola"},
+    {"voice": "pf_dora", "iso": "pt", "locale": "pt-BR", "gender": "Female", "label": "Dora"},
+    {"voice": "pm_alex", "iso": "pt", "locale": "pt-BR", "gender": "Male", "label": "Alex"},
+    {"voice": "pm_santa", "iso": "pt", "locale": "pt-BR", "gender": "Male", "label": "Santa"},
+]
 
-VOICE_PRESETS: dict[str, list[dict[str, str]]] = {
-    "en": [
-        {"id": "kokoro:af_heart", "engine": "kokoro", "voice": "af_heart", "label": "Kokoro Heart (F, fast)"},
-        {"id": "kokoro:am_michael", "engine": "kokoro", "voice": "am_michael", "label": "Kokoro Michael (M, fast)"},
-        {"id": "kokoro:af_bella", "engine": "kokoro", "voice": "af_bella", "label": "Kokoro Bella (F, fast)"},
-        {"id": "edge:en-US-JennyNeural", "engine": "edge", "voice": "en-US-JennyNeural", "label": "Edge Jenny (F, neural)"},
-        {"id": "edge:en-US-GuyNeural", "engine": "edge", "voice": "en-US-GuyNeural", "label": "Edge Guy (M, neural)"},
-        {"id": "edge:en-US-AriaNeural", "engine": "edge", "voice": "en-US-AriaNeural", "label": "Edge Aria (F, neural)"},
-    ],
-    "ur": [
-        {"id": "edge:ur-PK-UzmaNeural", "engine": "edge", "voice": "ur-PK-UzmaNeural", "label": "Uzma (F, Pakistan)"},
-        {"id": "edge:ur-PK-AsadNeural", "engine": "edge", "voice": "ur-PK-AsadNeural", "label": "Asad (M, Pakistan)"},
-        {"id": "edge:ur-IN-GulNeural", "engine": "edge", "voice": "ur-IN-GulNeural", "label": "Gul (F, India)"},
-        {"id": "edge:ur-IN-SalmanNeural", "engine": "edge", "voice": "ur-IN-SalmanNeural", "label": "Salman (M, India)"},
-    ],
-    "hi": [
-        {"id": "kokoro:hf_alpha", "engine": "kokoro", "voice": "hf_alpha", "label": "Kokoro Alpha (F, fast)"},
-        {"id": "kokoro:hm_omega", "engine": "kokoro", "voice": "hm_omega", "label": "Kokoro Omega (M, fast)"},
-        {"id": "edge:hi-IN-SwaraNeural", "engine": "edge", "voice": "hi-IN-SwaraNeural", "label": "Edge Swara (F, neural)"},
-        {"id": "edge:hi-IN-MadhurNeural", "engine": "edge", "voice": "hi-IN-MadhurNeural", "label": "Edge Madhur (M, neural)"},
-    ],
-    "es": [
-        {"id": "kokoro:ef_dora", "engine": "kokoro", "voice": "ef_dora", "label": "Kokoro Dora (F, fast)"},
-        {"id": "kokoro:em_alex", "engine": "kokoro", "voice": "em_alex", "label": "Kokoro Alex (M, fast)"},
-        {"id": "edge:es-ES-ElviraNeural", "engine": "edge", "voice": "es-ES-ElviraNeural", "label": "Edge Elvira (F, neural)"},
-        {"id": "edge:es-MX-DaliaNeural", "engine": "edge", "voice": "es-MX-DaliaNeural", "label": "Edge Dalia (F, neural)"},
-    ],
-    "ar": [
-        {"id": "edge:ar-SA-HamedNeural", "engine": "edge", "voice": "ar-SA-HamedNeural", "label": "Hamed (M, Saudi)"},
-        {"id": "edge:ar-SA-ZariyahNeural", "engine": "edge", "voice": "ar-SA-ZariyahNeural", "label": "Zariyah (F, Saudi)"},
-        {"id": "edge:ar-EG-SalmaNeural", "engine": "edge", "voice": "ar-EG-SalmaNeural", "label": "Salma (F, Egypt)"},
-        {"id": "edge:ar-EG-ShakirNeural", "engine": "edge", "voice": "ar-EG-ShakirNeural", "label": "Shakir (M, Egypt)"},
-    ],
-    "fr": [
-        {"id": "kokoro:ff_siwis", "engine": "kokoro", "voice": "ff_siwis", "label": "Kokoro Siwis (F, fast)"},
-        {"id": "edge:fr-FR-DeniseNeural", "engine": "edge", "voice": "fr-FR-DeniseNeural", "label": "Edge Denise (F, neural)"},
-        {"id": "edge:fr-FR-HenriNeural", "engine": "edge", "voice": "fr-FR-HenriNeural", "label": "Edge Henri (M, neural)"},
-    ],
-    "de": [
-        {"id": "edge:de-DE-KatjaNeural", "engine": "edge", "voice": "de-DE-KatjaNeural", "label": "Katja (F, neural)"},
-        {"id": "edge:de-DE-ConradNeural", "engine": "edge", "voice": "de-DE-ConradNeural", "label": "Conrad (M, neural)"},
-        {"id": "edge:de-DE-AmalaNeural", "engine": "edge", "voice": "de-DE-AmalaNeural", "label": "Amala (F, neural)"},
-        {"id": "edge:de-DE-KillianNeural", "engine": "edge", "voice": "de-DE-KillianNeural", "label": "Killian (M, neural)"},
-    ],
-    "pt": [
-        {"id": "kokoro:pf_dora", "engine": "kokoro", "voice": "pf_dora", "label": "Kokoro Dora (F, fast)"},
-        {"id": "kokoro:pm_alex", "engine": "kokoro", "voice": "pm_alex", "label": "Kokoro Alex (M, fast)"},
-        {"id": "edge:pt-BR-FranciscaNeural", "engine": "edge", "voice": "pt-BR-FranciscaNeural", "label": "Edge Francisca (F, neural)"},
-        {"id": "edge:pt-BR-AntonioNeural", "engine": "edge", "voice": "pt-BR-AntonioNeural", "label": "Edge Antonio (M, neural)"},
-    ],
+KOKORO_LANG_BY_PREFIX = {
+    "a": "en-us",
+    "b": "en-gb",
+    "e": "es",
+    "f": "fr-fr",
+    "h": "hi",
+    "i": "it",
+    "j": "ja",
+    "p": "pt-br",
+    "z": "cmn",
 }
+
+KOKORO_ISO = {item["iso"] for item in KOKORO_VOICES}
+RTL_ISO = {"ar", "ur", "fa", "he", "ps", "yi", "sd", "dv", "ug", "ckb"}
+
+TIER_ORDER = {"ultra": 0, "recommended": 1, "standard": 2}
+TIER_BADGE = {"ultra": "🔥", "recommended": "⭐", "standard": ""}
+TIER_LABEL = {
+    "ultra": "Ultra Realistic",
+    "recommended": "Highly Realistic",
+    "standard": "Standard",
+}
+
+ULTRA_EDGE = {
+    "en-US-AndrewMultilingualNeural",
+    "en-US-AvaMultilingualNeural",
+    "en-US-BrianMultilingualNeural",
+    "en-US-EmmaMultilingualNeural",
+    "en-US-SteffanNeural",
+    "en-US-ChristopherNeural",
+    "en-GB-RyanNeural",
+    "en-GB-SoniaNeural",
+}
+ULTRA_KOKORO = {"af_heart", "af_bella", "am_michael", "bm_george", "bf_emma"}
+
+RECOMMENDED_EDGE = {
+    "ur-PK-AsadNeural",
+    "ur-PK-UzmaNeural",
+    "hi-IN-MadhurNeural",
+    "hi-IN-SwaraNeural",
+    "ar-SA-HamedNeural",
+    "ar-SA-ZariyahNeural",
+    "es-ES-AlvaroNeural",
+    "es-ES-ElviraNeural",
+    "es-MX-JorgeNeural",
+    "es-MX-DaliaNeural",
+    "fr-FR-HenriNeural",
+    "fr-FR-DeniseNeural",
+    "fr-FR-YvesNeural",
+    "fr-FR-YvetteNeural",
+    "de-DE-ConradNeural",
+    "de-DE-KatjaNeural",
+    "de-DE-ChristophNeural",
+    "de-DE-TanjaNeural",
+    "pt-BR-AntonioNeural",
+    "pt-BR-FranciscaNeural",
+    "en-US-GuyNeural",
+    "en-US-JennyNeural",
+    "en-US-AriaNeural",
+    "en-GB-OliverNeural",
+    "en-GB-HollieNeural",
+    "ja-JP-KeitaNeural",
+    "ja-JP-NanamiNeural",
+    "ko-KR-InJoonNeural",
+    "ko-KR-SunHiNeural",
+    "zh-CN-YunxiNeural",
+    "zh-CN-XiaoxiaoNeural",
+    "it-IT-DiegoNeural",
+    "it-IT-IsabellaNeural",
+    "tr-TR-AhmetNeural",
+    "tr-TR-EmelNeural",
+    "id-ID-ArdiNeural",
+    "id-ID-GadisNeural",
+    "ru-RU-DmitryNeural",
+    "ru-RU-SvetlanaNeural",
+    "en-AU-NatashaNeural",
+    "en-IN-NeerjaNeural",
+    "en-IN-NeerjaExpressiveNeural",
+    "en-IN-PrabhatNeural",
+    "en-CA-ClaraNeural",
+    "en-CA-LiamNeural",
+    "es-US-AlonsoNeural",
+    "es-US-PalomaNeural",
+    "ar-EG-SalmaNeural",
+    "ar-EG-ShakirNeural",
+    "zh-TW-HsiaoChenNeural",
+    "zh-TW-YunJheNeural",
+    "zh-HK-HiuMaanNeural",
+    "zh-HK-WanLungNeural",
+    "pt-PT-DuarteNeural",
+    "pt-PT-RaquelNeural",
+    "fr-CA-SylvieNeural",
+    "fr-CA-AntoineNeural",
+    "de-AT-IngridNeural",
+    "de-AT-JonasNeural",
+    "ur-IN-GulNeural",
+    "ur-IN-SalmanNeural",
+    "nl-NL-ColetteNeural",
+    "nl-NL-MaartenNeural",
+    "pl-PL-MarekNeural",
+    "pl-PL-ZofiaNeural",
+    "vi-VN-HoaiMyNeural",
+    "vi-VN-NamMinhNeural",
+    "th-TH-PremwadeeNeural",
+    "th-TH-NiwatNeural",
+    "uk-UA-PolinaNeural",
+    "uk-UA-OstapNeural",
+    "bn-IN-TanishaaNeural",
+    "bn-IN-BashkarNeural",
+    "ms-MY-YasminNeural",
+    "ms-MY-OsmanNeural",
+}
+RECOMMENDED_KOKORO = {
+    "af_nicole",
+    "am_fenrir",
+    "bm_fable",
+    "hf_alpha",
+    "hm_omega",
+    "jf_alpha",
+    "zf_xiaoxiao",
+    "zm_yunxi",
+    "ef_dora",
+    "ff_siwis",
+    "pf_dora",
+    "if_sara",
+}
+
+FONT_PREFS: dict[str, list[str]] = {
+    "ur": ["Noto Nastaliq Urdu", "Noto Naskh Arabic", "Noto Sans Arabic"],
+    "ar": ["Noto Naskh Arabic", "Noto Sans Arabic"],
+    "fa": ["Noto Naskh Arabic", "Noto Sans Arabic"],
+    "ps": ["Noto Naskh Arabic", "Noto Sans Arabic"],
+    "he": ["Noto Sans Hebrew"],
+    "hi": ["Noto Sans Devanagari"],
+    "mr": ["Noto Sans Devanagari"],
+    "ne": ["Noto Sans Devanagari"],
+    "bn": ["Noto Sans Bengali"],
+    "gu": ["Noto Sans Gujarati"],
+    "ta": ["Noto Sans Tamil"],
+    "te": ["Noto Sans Telugu"],
+    "kn": ["Noto Sans Kannada"],
+    "ml": ["Noto Sans Malayalam"],
+    "ja": ["Noto Sans CJK JP", "Noto Sans JP", "Droid Sans Fallback"],
+    "zh": ["Noto Sans CJK SC", "Noto Sans SC", "Droid Sans Fallback"],
+    "ko": ["Noto Sans CJK KR", "Noto Sans KR", "Droid Sans Fallback"],
+    "th": ["Noto Sans Thai"],
+    "am": ["Noto Sans Ethiopic"],
+    "ka": ["Noto Sans Georgian"],
+    "km": ["Noto Sans Khmer"],
+    "lo": ["Noto Sans Lao"],
+    "my": ["Noto Sans Myanmar"],
+    "si": ["Noto Sans Sinhala"],
+    "hy": ["Noto Sans Armenian"],
+}
+
+_lock = threading.RLock()
+_live_voices: list[dict[str, Any]] | None = None
+_catalog_cache: dict[str, Any] | None = None
+
+
+def iso_of(code: str) -> str:
+    raw = (code or "en").strip()
+    if not raw:
+        return "en"
+    return raw.replace("_", "-").split("-")[0].lower()
+
+
+def resolve_language(code: str) -> str:
+    """Accept ISO codes, locales, or common language names and return a catalog locale."""
+    raw = (code or "en").strip()
+    catalog_data = catalog()
+    locales = {item["code"] for item in catalog_data["languages"]}
+    if raw in locales:
+        return raw
+    lowered = raw.lower().replace("_", "-")
+    for item in catalog_data["languages"]:
+        if item["code"].lower() == lowered:
+            return item["code"]
+        if item["label"].lower() == raw.lower() or item.get("language_name", "").lower() == raw.lower():
+            return item["code"]
+    iso = iso_of(raw)
+    if iso in ISO_DEFAULT_LOCALE and ISO_DEFAULT_LOCALE[iso] in locales:
+        return ISO_DEFAULT_LOCALE[iso]
+    for item in catalog_data["languages"]:
+        if item["iso"] == iso:
+            return item["code"]
+    return "en-US"
+
+
+def language_info(code: str) -> dict[str, Any]:
+    locale = resolve_language(code)
+    for item in catalog()["languages"]:
+        if item["code"] == locale:
+            return item
+    iso = iso_of(code)
+    return {
+        "code": locale,
+        "iso": iso,
+        "label": code,
+        "language_name": code,
+        "rtl": iso in RTL_ISO,
+        "caption_font": caption_font_for(iso),
+        "kokoro_lang": None,
+        "default_engine": "edge",
+        "pinned": False,
+    }
+
+
+def caption_font_for(iso: str) -> str:
+    prefs = FONT_PREFS.get(iso, ["Noto Sans"])
+    installed = _installed_fonts()
+    for name in prefs:
+        if not installed or name in installed:
+            return name
+    return prefs[0]
+
+
+def kokoro_lang_for_voice(voice: str, language: str | None = None) -> str:
+    prefix = (voice or "a")[:1].lower()
+    if prefix in KOKORO_LANG_BY_PREFIX:
+        return KOKORO_LANG_BY_PREFIX[prefix]
+    info = language_info(language or "en")
+    return info.get("kokoro_lang") or "en-us"
 
 
 def default_voice_id(language: str) -> str:
-    presets = VOICE_PRESETS.get(language) or VOICE_PRESETS["en"]
+    locale = resolve_language(language)
+    presets = catalog()["voices"].get(locale) or catalog()["voices"].get("en-US") or []
+    if not presets:
+        return "edge:en-US-JennyNeural"
     return presets[0]["id"]
 
 
@@ -130,11 +350,382 @@ def parse_voice_id(voice_id: str) -> tuple[str, str]:
     return "edge", voice_id
 
 
-def catalog() -> dict[str, Any]:
+def voices_for(language: str) -> list[dict[str, Any]]:
+    locale = resolve_language(language)
+    return list(catalog()["voices"].get(locale) or [])
+
+
+def catalog(*, refresh: bool = False) -> dict[str, Any]:
+    global _catalog_cache
+    with _lock:
+        if refresh:
+            refresh_edge_voices()
+        if _catalog_cache is None or refresh:
+            _catalog_cache = _build_catalog(_load_edge_voices())
+        return _catalog_cache
+
+
+def search_catalog(
+    query: str = "",
+    *,
+    engine: str | None = None,
+    gender: str | None = None,
+    pinned_only: bool = False,
+    top_only: bool = False,
+) -> dict[str, Any]:
+    data = catalog()
+    needle = (query or "").strip().lower()
+    engine = (engine or "").strip().lower() or None
+    gender = (gender or "").strip().lower() or None
+    languages = []
+    voices: dict[str, list[dict[str, Any]]] = {}
+    for lang in data["languages"]:
+        if pinned_only and not lang.get("pinned"):
+            continue
+        lang_voices = []
+        for voice in data["voices"].get(lang["code"], []):
+            if engine and voice.get("engine") != engine:
+                continue
+            if gender and str(voice.get("gender", "")).lower() != gender:
+                continue
+            if top_only and voice.get("tier") not in {"ultra", "recommended"}:
+                continue
+            hay = " ".join(
+                str(voice.get(key, ""))
+                for key in (
+                    "id",
+                    "label",
+                    "display_label",
+                    "voice",
+                    "engine",
+                    "gender",
+                    "locale",
+                    "country",
+                    "language_name",
+                    "tier",
+                    "badge",
+                )
+            ).lower()
+            lang_hay = " ".join(
+                str(lang.get(key, ""))
+                for key in ("code", "iso", "label", "language_name", "country", "locale")
+            ).lower()
+            if needle and needle not in hay and needle not in lang_hay:
+                continue
+            lang_voices.append(voice)
+        lang_match = (not needle) or needle in " ".join(
+            str(lang.get(key, "")) for key in ("code", "iso", "label", "language_name", "country")
+        ).lower()
+        if lang_voices:
+            languages.append(lang)
+            voices[lang["code"]] = lang_voices
+        elif lang_match and not engine and not gender and not top_only:
+            languages.append(lang)
+            voices[lang["code"]] = list(data["voices"].get(lang["code"], []))
     return {
-        "languages": [
-            {"code": code, **{k: v for k, v in meta.items() if k != "kokoro_lang"}}
-            for code, meta in LANGUAGES.items()
-        ],
-        "voices": VOICE_PRESETS,
+        "query": query,
+        "languages": languages,
+        "voices": voices,
+        "counts": {
+            "languages": len(languages),
+            "voices": sum(len(v) for v in voices.values()),
+        },
     }
+
+
+def refresh_edge_voices() -> bool:
+    """Try a live Edge voice list and keep it in memory + local cache."""
+    global _live_voices, _catalog_cache
+    try:
+        import asyncio
+        import edge_tts
+
+        live = asyncio.run(edge_tts.list_voices())
+    except Exception:
+        return False
+    slim = [_slim_edge(item) for item in live if item.get("ShortName")]
+    if len(slim) < 50:
+        return False
+    with _lock:
+        _live_voices = slim
+        _catalog_cache = None
+        try:
+            LIVE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            LIVE_CACHE_PATH.write_text(
+                json.dumps({"source": "live", "count": len(slim), "voices": slim}, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+    return True
+
+
+def _load_edge_voices() -> list[dict[str, Any]]:
+    if _live_voices:
+        return list(_live_voices)
+    if LIVE_CACHE_PATH.exists():
+        try:
+            payload = json.loads(LIVE_CACHE_PATH.read_text(encoding="utf-8"))
+            voices = payload.get("voices") or []
+            if len(voices) >= 50:
+                return voices
+        except Exception:
+            pass
+    payload = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+    return list(payload.get("voices") or [])
+
+
+def _build_catalog(edge_voices: list[dict[str, Any]]) -> dict[str, Any]:
+    languages: dict[str, dict[str, Any]] = {}
+    voices: dict[str, list[dict[str, Any]]] = {}
+
+    for raw in edge_voices:
+        locale = str(raw.get("Locale") or "")
+        short = str(raw.get("ShortName") or "")
+        if not locale or not short:
+            continue
+        iso = iso_of(locale)
+        locale_name = str(raw.get("LocaleName") or locale)
+        language_name, country = _split_locale_name(locale_name)
+        languages.setdefault(
+            locale,
+            {
+                "code": locale,
+                "iso": iso,
+                "locale": locale,
+                "label": locale_name,
+                "language_name": language_name,
+                "country": country,
+                "rtl": iso in RTL_ISO,
+                "caption_font": caption_font_for(iso),
+                "kokoro_lang": _kokoro_lang_for_iso(iso, locale),
+                "default_engine": "kokoro" if iso in KOKORO_ISO else "edge",
+                "pinned": locale in PINNED_LOCALES,
+            },
+        )
+        gender = str(raw.get("Gender") or "")
+        short_name = short.split("-")[-1].replace("Neural", "")
+        voices.setdefault(locale, []).append(
+            {
+                "id": f"edge:{short}",
+                "engine": "edge",
+                "voice": short,
+                "label": f"Edge {short_name} ({_gender_letter(gender)}, {country or locale})",
+                "gender": gender,
+                "locale": locale,
+                "country": country,
+                "language_name": language_name,
+            }
+        )
+
+    kokoro_by_locale: dict[str, list[dict[str, Any]]] = {}
+    for item in KOKORO_VOICES:
+        locale = item["locale"]
+        if locale not in languages:
+            continue
+        gender = item["gender"]
+        kokoro_by_locale.setdefault(locale, []).append(
+            {
+                "id": f"kokoro:{item['voice']}",
+                "engine": "kokoro",
+                "voice": item["voice"],
+                "label": f"Kokoro {item['label']} ({_gender_letter(gender)}, fast)",
+                "gender": gender,
+                "locale": locale,
+                "country": languages[locale]["country"],
+                "language_name": languages[locale]["language_name"],
+            }
+        )
+
+    for locale, items in list(voices.items()):
+        edge = [v for v in items if v["engine"] != "kokoro"]
+        merged = [_decorate_voice(v) for v in (kokoro_by_locale.get(locale, []) + edge)]
+        voices[locale] = _sort_voices(merged)
+
+    ordered = sorted(
+        languages.values(),
+        key=lambda item: (
+            0 if item["code"] in PINNED_LOCALES else 1,
+            PINNED_LOCALES.index(item["code"]) if item["code"] in PINNED_LOCALES else 99,
+            item["label"].lower(),
+        ),
+    )
+    kokoro_count = sum(1 for items in voices.values() for voice in items if voice["engine"] == "kokoro")
+    edge_count = sum(1 for items in voices.values() for voice in items if voice["engine"] == "edge")
+    return {
+        "languages": ordered,
+        "voices": voices,
+        "pinned": PINNED_LOCALES,
+        "counts": {
+            "languages": len(ordered),
+            "iso_languages": len({item["iso"] for item in ordered}),
+            "voices": kokoro_count + edge_count,
+            "kokoro": kokoro_count,
+            "edge": edge_count,
+        },
+        "source": "live" if _live_voices else "snapshot",
+    }
+
+
+def classify_voice(engine: str, voice: str) -> tuple[str, str]:
+    name = voice or ""
+    if engine == "kokoro":
+        if name in ULTRA_KOKORO:
+            return "ultra", TIER_BADGE["ultra"]
+        if name in RECOMMENDED_KOKORO:
+            return "recommended", TIER_BADGE["recommended"]
+        return "standard", ""
+    upper = name
+    if (
+        upper in ULTRA_EDGE
+        or "MultilingualNeural" in upper
+        or "DragonHD" in upper
+        or upper.endswith("HDNeural")
+        or "HDNeural" in upper
+    ):
+        return "ultra", TIER_BADGE["ultra"]
+    if upper in RECOMMENDED_EDGE:
+        return "recommended", TIER_BADGE["recommended"]
+    return "standard", ""
+
+
+def _decorate_voice(voice: dict[str, Any]) -> dict[str, Any]:
+    tier, badge = classify_voice(str(voice.get("engine") or ""), str(voice.get("voice") or ""))
+    decorated = dict(voice)
+    decorated["tier"] = tier
+    decorated["badge"] = badge
+    decorated["display_label"] = _display_label(decorated)
+    decorated["label"] = decorated["display_label"]
+    return decorated
+
+
+def _display_label(voice: dict[str, Any]) -> str:
+    badge = voice.get("badge") or ""
+    gender = voice.get("gender") or "Unknown"
+    engine = "Kokoro" if voice.get("engine") == "kokoro" else "Edge"
+    tier_label = TIER_LABEL.get(str(voice.get("tier") or "standard"), "Standard")
+    raw = str(voice.get("voice") or "")
+    if voice.get("engine") == "kokoro":
+        pretty = raw.split("_", 1)[-1].replace("_", " ").title()
+    else:
+        pretty = raw.split("-")[-1].replace("MultilingualNeural", " Multilingual").replace("Neural", "").strip()
+    prefix = f"{badge} " if badge else ""
+    return f"{prefix}{pretty} — {gender} ({engine} · {tier_label})"
+
+
+def _sort_voices(voices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted(
+        voices,
+        key=lambda item: (
+            TIER_ORDER.get(str(item.get("tier") or "standard"), 9),
+            0 if item.get("engine") == "kokoro" else 1,
+            str(item.get("display_label") or item.get("label") or ""),
+        ),
+    )
+
+
+def voices_payload(*, refresh: bool = False) -> dict[str, Any]:
+    data = catalog(refresh=refresh)
+    flat = []
+    for locale, items in data["voices"].items():
+        for voice in items:
+            flat.append({**voice, "language": locale})
+    flat = _sort_voices(flat)
+    return {
+        "voices": flat,
+        "by_language": data["voices"],
+        "languages": data["languages"],
+        "counts": data["counts"],
+        "pinned": data["pinned"],
+        "source": data["source"],
+        "legend": {
+            "ultra": {"badge": "🔥", "label": "Ultra-Realistic"},
+            "recommended": {"badge": "⭐", "label": "Top Pick"},
+        },
+    }
+
+
+def _kokoro_lang_for_iso(iso: str, locale: str) -> str | None:
+    if iso == "en":
+        return "en-gb" if locale == "en-GB" else "en-us"
+    return {
+        "es": "es",
+        "fr": "fr-fr",
+        "hi": "hi",
+        "it": "it",
+        "ja": "ja",
+        "pt": "pt-br",
+        "zh": "cmn",
+    }.get(iso)
+
+
+def _split_locale_name(locale_name: str) -> tuple[str, str]:
+    if "(" in locale_name and locale_name.endswith(")"):
+        language, country = locale_name.rsplit("(", 1)
+        return language.strip(), country[:-1].strip()
+    return locale_name, ""
+
+
+def _gender_letter(gender: str) -> str:
+    value = (gender or "").lower()
+    if value.startswith("f"):
+        return "F"
+    if value.startswith("m"):
+        return "M"
+    return "?"
+
+
+def _slim_edge(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "ShortName": item.get("ShortName"),
+        "Gender": item.get("Gender"),
+        "Locale": item.get("Locale"),
+        "LocaleName": item.get("LocaleName"),
+        "FriendlyName": item.get("FriendlyName"),
+        "Status": item.get("Status"),
+    }
+
+
+@lru_cache(maxsize=1)
+def _installed_fonts() -> set[str]:
+    names: set[str] = set()
+    try:
+        import subprocess
+
+        result = subprocess.run(["fc-list", ":", "family"], capture_output=True, text=True, check=False)
+        for line in (result.stdout or "").splitlines():
+            for part in line.split(","):
+                names.add(part.strip())
+    except Exception:
+        pass
+    return names
+
+
+class _LanguageMap(dict):
+    """Dict-like view so older `LANGUAGES.get(code)` callers keep working."""
+
+    def get(self, key, default=None):  # type: ignore[override]
+        if key is None:
+            return default
+        try:
+            return language_info(str(key))
+        except Exception:
+            return default
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        iso = iso_of(key)
+        return any(item["code"] == key or item["iso"] == iso for item in catalog()["languages"])
+
+
+class _VoiceMap(dict):
+    def get(self, key, default=None):  # type: ignore[override]
+        if key is None:
+            return default if default is not None else []
+        found = voices_for(str(key))
+        return found if found else (default if default is not None else [])
+
+
+LANGUAGES = _LanguageMap()
+VOICE_PRESETS = _VoiceMap()

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from studio.schemas import EditCue, WordTiming
-from studio.voices import LANGUAGES
+from studio.voices import language_info
 
 
 def _ass_time(seconds: float) -> str:
@@ -26,7 +26,7 @@ def _escape(text: str) -> str:
 
 
 def _font_for(language: str) -> str:
-    return (LANGUAGES.get(language) or {}).get("caption_font") or "Noto Sans"
+    return language_info(language).get("caption_font") or "Noto Sans"
 
 
 def write_ass(
@@ -42,7 +42,7 @@ def write_ass(
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     font = _font_for(language)
-    rtl = bool((LANGUAGES.get(language) or {}).get("rtl"))
+    rtl = bool(language_info(language).get("rtl"))
     use_karaoke = karaoke if karaoke is not None else ("Karaoke" in style or height > width)
     play_res = f"{width}x{height}"
     fontsize = 78 if height > width else 58

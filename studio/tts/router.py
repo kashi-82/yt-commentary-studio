@@ -9,7 +9,7 @@ from studio.tts.clone_engine import CloneEngine
 from studio.tts.edge_engine import EdgeEngine
 from studio.tts.fallback_engine import FallbackEngine
 from studio.tts.kokoro_engine import KokoroEngine
-from studio.voices import LANGUAGES, default_voice_id, parse_voice_id
+from studio.voices import default_voice_id, language_info, parse_voice_id, voices_for
 
 
 class TTSRouter:
@@ -35,7 +35,7 @@ class TTSRouter:
         if engine_name == "clone":
             if self.clone.available():
                 return self.clone, voice
-            engine_name = (LANGUAGES.get(language) or {}).get("default_engine", "edge")
+            engine_name = language_info(language).get("default_engine", "edge")
             engine = self.engines()[engine_name]
             voice = parse_voice_id(default_voice_id(language))[1]
 
@@ -43,7 +43,7 @@ class TTSRouter:
             return engine, voice
 
         # Prefer the language default, then the other neural engine, then offline fallback.
-        default_engine = (LANGUAGES.get(language) or {}).get("default_engine", "edge")
+        default_engine = language_info(language).get("default_engine", "edge")
         order = [default_engine, "kokoro" if default_engine != "kokoro" else "edge", "edge"]
         seen: set[str] = set()
         for name in order:
@@ -57,9 +57,7 @@ class TTSRouter:
                     fallback_voice = parse_voice_id(default_voice_id(language))[1]
                     if name == "edge" and not fallback_voice.endswith("Neural"):
                         # Keep an Edge neural voice for this language.
-                        from studio.voices import VOICE_PRESETS
-
-                        for preset in VOICE_PRESETS.get(language, []):
+                        for preset in voices_for(language):
                             if preset["engine"] == "edge":
                                 fallback_voice = preset["voice"]
                                 break
@@ -85,9 +83,7 @@ class TTSRouter:
         except Exception:
             if engine.name != "edge" and self.edge.available():
                 edge_voice = voice
-                from studio.voices import VOICE_PRESETS
-
-                for preset in VOICE_PRESETS.get(language, []):
+                for preset in voices_for(language):
                     if preset["engine"] == "edge":
                         edge_voice = preset["voice"]
                         break

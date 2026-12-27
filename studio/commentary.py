@@ -12,7 +12,7 @@ import httpx
 
 from studio.config import settings
 from studio.schemas import AnalysisResult, EditCue, SceneCut, ScriptPackage
-from studio.voices import LANGUAGES
+from studio.voices import iso_of, language_info
 from studio.vram import unload_ollama, vram_manager
 
 LogFn = Callable[[str], None]
@@ -105,7 +105,7 @@ def generate_script(
 
 
 def fallback_script(analysis: AnalysisResult, *, language: str, style: str) -> ScriptPackage:
-    lang_label = (LANGUAGES.get(language) or {}).get("label", language)
+    lang_label = language_info(language).get("label", language)
     topic = _topic_from_analysis(analysis)
     hook = _localized_hook(language, topic, style)
     beats = []
@@ -202,7 +202,7 @@ def _vision_caption(image: Path, scene: SceneCut) -> str:
 
 
 def _ollama_script(analysis: AnalysisResult, *, language: str, style: str) -> str:
-    lang_label = (LANGUAGES.get(language) or {}).get("label", language)
+    lang_label = language_info(language).get("label", language)
     scene_lines = [
         f"- {s.start:.2f}-{s.end:.2f}s: {s.summary or 'untitled scene'}"
         for s in analysis.scenes
@@ -312,6 +312,7 @@ def _topic_from_analysis(analysis: AnalysisResult) -> str:
 
 
 def _localized_hook(language: str, topic: str, style: str) -> str:
+    iso = iso_of(language)
     hooks = {
         "en": f"Stop scrolling — what happens in the next few seconds changes how you see {topic}.",
         "ur": f"ذرا رکیں — اگلے چند سیکنڈ میں جو ہوگا وہ {topic} کو دیکھنے کا انداز بدل دے گا۔",
@@ -321,8 +322,21 @@ def _localized_hook(language: str, topic: str, style: str) -> str:
         "fr": f"Attendez — ce qui se passe dans les prochaines secondes change votre regard sur {topic}.",
         "de": f"Kurz innehalten — was in den nächsten Sekunden passiert, verändert den Blick auf {topic}.",
         "pt": f"Espera — o que acontece nos próximos segundos muda a forma como você vê {topic}.",
+        "tr": f"Dur — önümüzdeki birkaç saniyede olanlar {topic} konusuna bakışını değiştirecek.",
+        "id": f"Tunggu — apa yang terjadi dalam beberapa detik ke depan mengubah cara kamu melihat {topic}.",
+        "ru": f"Подождите — то, что произойдёт в ближайшие секунды, изменит ваш взгляд на {topic}.",
+        "ja": f"止まってください。この数秒で起きることが、{topic}の見え方を変えます。",
+        "ko": f"잠깐만요. 앞으로 몇 초 동안 벌어질 일이 {topic}을 보는 방식을 바꿉니다.",
+        "it": f"Aspetta: quello che succede nei prossimi secondi cambia il modo in cui vedi {topic}.",
+        "zh": f"先别划走。接下来几秒发生的事，会改变你看待{topic}的方式。",
+        "fa": f"کمی صبر کنید — آنچه در چند ثانیه آینده رخ می‌دهد نگاه شما به {topic} را عوض می‌کند.",
+        "he": f"רגע — מה שיקרה בשניות הקרובות ישנה את הדרך שבה אתם רואים את {topic}.",
+        "ps": f"لږ تم شئ — په راتلونکو څو ثانیو کې چې څه کېږي، ستاسو د {topic} لید به بدل کړي.",
     }
-    hook = hooks.get(language, hooks["en"])
+    hook = hooks.get(iso)
+    if not hook:
+        label = language_info(language).get("language_name") or language_info(language).get("label") or language
+        hook = f"[{label}] Stop scrolling — what happens in the next few seconds changes how you see {topic}."
     if style == "High-Retention Hook":
         return hook
     if style == "Explainer":
@@ -331,11 +345,12 @@ def _localized_hook(language: str, topic: str, style: str) -> str:
             "ur": f"{topic} کی سادہ وضاحت یہ ہے، اور تفصیل اس لیے اہم ہے کیونکہ نتیجہ یہیں سے بدلتا ہے۔",
             "hi": f"{topic} का सरल रूप यही है, और बारीकियाँ इसलिए मायने रखती हैं क्योंकि नतीजा यहीं बदलता है।",
         }
-        return explain.get(language, hook)
+        return explain.get(iso, hook)
     return hook
 
 
 def _localized_beat(language: str, index: int, bit: str, style: str) -> str:
+    iso = iso_of(language)
     templates = {
         "en": "Watch this beat closely: {bit}. The important part is not the surface action, it is the consequence.",
         "ur": "اس لمحے کو غور سے دیکھیں: {bit}۔ اصل بات سطح پر نظر آنے والی حرکت نہیں، اس کا نتیجہ ہے۔",
@@ -345,15 +360,27 @@ def _localized_beat(language: str, index: int, bit: str, style: str) -> str:
         "fr": "Regardez ce moment de près : {bit}. L'essentiel n'est pas le geste, c'est la conséquence.",
         "de": "Schau dir diesen Moment genau an: {bit}. Entscheidend ist nicht die Geste, sondern die Folge.",
         "pt": "Olhe este momento com atenção: {bit}. O importante não é o gesto, é a consequência.",
+        "tr": "Bu ana dikkat et: {bit}. Önemli olan görünen hareket değil, sonucudur.",
+        "id": "Perhatikan momen ini: {bit}. Yang penting bukan gerakannya, melainkan akibatnya.",
+        "ru": "Посмотрите на этот момент внимательно: {bit}. Важно не само действие, а его последствие.",
+        "ja": "この瞬間をよく見てください。{bit}。大切なのは表面の動きではなく、その結果です。",
+        "ko": "이 장면을 자세히 보세요. {bit}. 중요한 것은 겉으로 보이는 동작이 아니라 그 결과입니다.",
+        "it": "Guarda questo momento con attenzione: {bit}. Conta la conseguenza, non solo il gesto.",
+        "zh": "请仔细看这一幕：{bit}。关键不在表面动作，而在它带来的结果。",
+        "fa": "این لحظه را با دقت ببینید: {bit}. مهم حرکت ظاهری نیست، پیامد آن است.",
+        "he": "הביטו ברגע הזה מקרוב: {bit}. מה שחשוב הוא לא המחווה, אלא התוצאה.",
+        "ps": "دې شیبې ته په غور وګورئ: {bit}. مهمه خبره ظاهري حرکت نه، بلکې پایله ده.",
     }
     cleaned = bit.strip().rstrip(".!?")[:180]
-    line = templates.get(language, templates["en"]).format(bit=cleaned)
-    if style == "Storytelling":
-        return line
-    return line
+    template = templates.get(iso)
+    if not template:
+        label = language_info(language).get("language_name") or language
+        template = f"[{label}] Watch this beat closely: {{bit}}. The important part is the consequence."
+    return template.format(bit=cleaned)
 
 
 def _localized_title(language: str, topic: str, style: str) -> str:
+    iso = iso_of(language)
     titles = {
         "en": f"{topic}: the detail most people miss",
         "ur": f"{topic}: وہ تفصیل جو اکثر لوگ نظرانداز کر دیتے ہیں",
@@ -363,5 +390,18 @@ def _localized_title(language: str, topic: str, style: str) -> str:
         "fr": f"{topic} : le détail que presque personne ne voit",
         "de": f"{topic}: das Detail, das die meisten übersehen",
         "pt": f"{topic}: o detalhe que quase ninguém percebe",
+        "tr": f"{topic}: çoğu kişinin kaçırdığı ayrıntı",
+        "id": f"{topic}: detail yang sering terlewat",
+        "ru": f"{topic}: деталь, которую почти никто не замечает",
+        "ja": f"{topic}：多くの人が見逃すポイント",
+        "ko": f"{topic}: 대부분이 놓치는 디테일",
+        "it": f"{topic}: il dettaglio che quasi nessuno nota",
+        "zh": f"{topic}：多数人忽略的细节",
+        "fa": f"{topic}: جزئیاتی که بیشتر مردم از دست می‌دهند",
+        "he": f"{topic}: הפרט שרוב האנשים מפספסים",
+        "ps": f"{topic}: هغه تفصيل چې ډېری خلک یې له پامه غورځوي",
     }
-    return titles.get(language, titles["en"])
+    if iso in titles:
+        return titles[iso]
+    label = language_info(language).get("language_name") or language
+    return f"{topic}: the detail most people miss ({label})"
