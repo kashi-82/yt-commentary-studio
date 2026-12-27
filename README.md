@@ -1,3 +1,94 @@
-# New repo
+# YT Commentary Studio
 
-This repo was created by a Cursor cloud agent.
+Local-first Windows software that turns a source video into hook-first **Explainer / Documentary / Storytelling** commentary for **Long-form (16:9)** and **Shorts (9:16)**.
+
+Everything runs on your PC: analysis, Ollama scripts, voices, mastering, and export. **No paid APIs.**
+
+This Phase 1 MVP is built for:
+
+| Part | Spec |
+| --- | --- |
+| OS | Windows 10/11 |
+| CPU | AMD Ryzen 7 3700X (8C/16T) |
+| GPU | NVIDIA GeForce GTX 1660 SUPER, **6 GB GDDR6**, Turing NVENC |
+| RAM | 32 GB |
+| Disk | ~236 GB free |
+
+## What it does
+
+1. Upload a local source video.
+2. Transcribe speech, detect scene cuts, and optionally strip original narration with Demucs while keeping ambience.
+3. Summarize keyframes with Ollama `qwen2.5vl:3b` and write culturally adapted commentary plus an edit decision list with `qwen2.5:7b`.
+4. Speak the script with **Kokoro-82M** (fast local) or **Edge neural voices** (Urdu, Arabic, German, and 100+ languages).
+5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, ducked ambience, and ASS captions.
+6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, and `script.txt`.
+
+## Windows quickstart
+
+1. Install [Python 3.11 or 3.12](https://www.python.org/downloads/), [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) (full build on PATH), the NVIDIA driver, and [Ollama](https://ollama.com).
+2. Open PowerShell in this folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
+```
+
+3. Launch:
+
+```bat
+run_windows.bat
+```
+
+4. Open [http://localhost:8000](http://localhost:8000).
+
+The setup script creates `.venv`, installs dependencies, pulls `qwen2.5vl:3b` and `qwen2.5:7b`, downloads Kokoro weights, and runs the test suite.
+
+## Voice routing
+
+| Language | Default engine | Why |
+| --- | --- | --- |
+| English, Hindi, Spanish, French, Portuguese | Kokoro-82M | Fast, local, ~300 MB |
+| Urdu, Arabic, German | Edge neural | Best free quality for these languages |
+| Any language if Kokoro weights are missing | Edge, then offline fallback | Pipeline still finishes |
+
+Voice cloning (`XTTS-v2` / Chatterbox) is a reserved plug-in slot. Phase 1 keeps it disabled.
+
+## 6 GB VRAM rule
+
+Only **one** GPU model is loaded at a time. After each stage the studio unloads the model, runs `gc.collect()`, calls `torch.cuda.empty_cache()` when CUDA is present, and sends Ollama `keep_alive: 0`.
+
+Typical sequential occupancy on the 1660 SUPER:
+
+- Whisper `large-v3-turbo` `int8_float16` ≈ 1.5 GB
+- `qwen2.5vl:3b` ≈ 3–4 GB
+- `qwen2.5:7b` Q4 ≈ 4.5–5.5 GB
+- Kokoro ≈ 0.3 GB
+- NVENC encode uses the encoder block, not the 7B LLM
+
+If NVENC cannot open, renders fall back to `libx264 -crf 18`.
+
+## Manual developer commands
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+pip install -r requirements-ml.txt
+python scripts\download_models.py
+python -m studio
+pytest -q
+```
+
+Linux/CI uses the same pipeline with CPU Whisper fallbacks and `libx264`.
+
+## Project layout
+
+```
+studio/                 FastAPI app, pipeline, TTS, editor
+studio/static/          Local web UI
+tests/                  Unit + synthetic FFmpeg end-to-end renders
+setup_windows.ps1       1-click Windows setup
+run_windows.bat         Launch http://localhost:8000
+ARCHITECTURE.md         Stage-by-stage design for the 6 GB card
+```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the sequential VRAM plan, mastering chain, and render graph.

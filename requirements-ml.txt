@@ -1,0 +1,9 @@
+# Optional local ML stack for Kashan's Windows PC (GTX 1660 SUPER, 6 GB VRAM)
+# Install AFTER requirements.txt. Torch is pulled separately by setup_windows.ps1
+# so the CUDA wheel matches the installed NVIDIA driver.
+
+faster-whisper>=1.1.0
+kokoro-onnx>=0.4.9
+onnxruntime>=1.19.0
+demucs>=4.0.1
+soundfile>=0.12.1
