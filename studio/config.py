@@ -23,10 +23,15 @@ class Settings(BaseSettings):
     jobs_dir: Path = ROOT / "data" / "jobs"
     models_dir: Path = ROOT / "data" / "models"
     export_dir: Path = ROOT / "exports"
+    cache_dir: Path = ROOT / "data" / "cache"
+    presets_dir: Path = ROOT / "data" / "presets"
+    fonts_dir: Path = ROOT / "studio" / "assets" / "fonts"
 
     ollama_url: str = "http://127.0.0.1:11434"
-    ollama_vision_model: str = "qwen2.5vl:3b"
-    ollama_script_model: str = "qwen2.5:7b"
+    ollama_vision_model: str = "qwen3.5:4b"
+    ollama_script_model: str = "qwen3.5:4b"
+
+    vision_max_side: int = 768
 
     whisper_model: str = "large-v3-turbo"
     whisper_compute_cuda: str = "int8_float16"
@@ -57,6 +62,8 @@ class Settings(BaseSettings):
             self.jobs_dir,
             self.models_dir,
             self.export_dir,
+            self.cache_dir,
+            self.presets_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
 

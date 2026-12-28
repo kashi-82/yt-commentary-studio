@@ -11,16 +11,18 @@ from studio.schemas import WordTiming
 from studio.tts.timing import remap_timings
 
 
-MASTER_FILTER = (
+VOICE_CHAIN = (
     "highpass=f=80,"
     "equalizer=f=180:t=q:w=1.0:g=1.6,"
     "equalizer=f=3200:t=q:w=1.4:g=2.4,"
     "equalizer=f=6500:t=q:w=1.2:g=1.1,"
+    "deesser=i=0.25:m=0.4:f=0.5,"
     "acompressor=threshold=-18dB:ratio=3:attack=12:release=180:makeup=2,"
     "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-42dB:"
-    "stop_periods=-1:stop_duration=0.38:stop_threshold=-42dB:detection=rms,"
-    "loudnorm=I=-14:TP=-1.5:LRA=11"
+    "stop_periods=-1:stop_duration=0.38:stop_threshold=-42dB:detection=rms"
 )
+LOUDNESS = "loudnorm=I=-14:TP=-1.5:LRA=11"
+MASTER_FILTER = f"{VOICE_CHAIN},{LOUDNESS}"
 
 
 def master_voice(
@@ -36,14 +38,7 @@ def master_voice(
     filt = MASTER_FILTER
     if measured:
         filt = (
-            "highpass=f=80,"
-            "equalizer=f=180:t=q:w=1.0:g=1.6,"
-            "equalizer=f=3200:t=q:w=1.4:g=2.4,"
-            "equalizer=f=6500:t=q:w=1.2:g=1.1,"
-            "acompressor=threshold=-18dB:ratio=3:attack=12:release=180:makeup=2,"
-            "silenceremove=start_periods=1:start_duration=0.04:start_threshold=-42dB:"
-            "stop_periods=-1:stop_duration=0.38:stop_threshold=-42dB:detection=rms,"
-            "loudnorm=I=-14:TP=-1.5:LRA=11:"
+            f"{MASTER_FILTER}:"
             f"measured_I={measured['input_i']}:"
             f"measured_TP={measured['input_tp']}:"
             f"measured_LRA={measured['input_lra']}:"
@@ -80,12 +75,13 @@ def _measure_loudnorm(src: Path) -> dict[str, str] | None:
         "-i",
         str(src),
         "-af",
-        "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json",
+        # Measure after the EQ and compressor, because that is the signal loudnorm receives.
+        f"{MASTER_FILTER}:print_format=json",
         "-f",
         "null",
         "-",
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     blob = result.stderr or ""
     match = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", blob, re.S)
     if not match:
@@ -112,41 +108,38 @@ def mix_commentary(
     """Mix mastered commentary over ducked ambient audio and optional music."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     target = duration or media_duration(commentary)
-    inputs = ["-i", str(commentary)]
-    filters: list[str] = []
-    mix_labels = ["[vo]"]
-    filters.append(f"[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,apad=whole_dur={target:.3f}[vo]")
-
-    next_index = 1
+    stereo = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+    beds: list[tuple[Path, float, list[str]]] = []
     if ambient and ambient.exists():
-        inputs += ["-i", str(ambient)]
+        beds.append((ambient, 0.55, []))
+    if music and music.exists():
+        # Music sits louder in the gaps because it is ducked under the voice.
+        beds.append((music, 0.22 if duck else 0.12, ["-stream_loop", "-1"]))
+
+    inputs = ["-i", str(commentary)]
+    filters = [f"[0:a]{stereo},apad=whole_dur={target:.3f}[vo]"]
+    if beds and duck:
+        keys = "".join(f"[key{i}]" for i in range(len(beds)))
+        filters.append(f"[vo]asplit={len(beds) + 1}[vo_mix]{keys}")
+        labels = ["[vo_mix]"]
+    else:
+        labels = ["[vo]"]
+    for i, (path, volume, options) in enumerate(beds):
+        inputs += [*options, "-i", str(path)]
         filters.append(
-            f"[{next_index}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,"
-            f"atrim=0:{target:.3f},apad=whole_dur={target:.3f},volume=0.55[amb]"
+            f"[{i + 1}:a]{stereo},atrim=0:{target:.3f},apad=whole_dur={target:.3f},volume={volume}[bed{i}]"
         )
         if duck:
-            filters.append("[vo]asplit=2[vo_mix][vo_sc]")
             filters.append(
-                "[amb][vo_sc]sidechaincompress=threshold=0.03:ratio=8:attack=25:release=280:makeup=1[amb_d]"
+                f"[bed{i}][key{i}]sidechaincompress=threshold=0.03:ratio=8:attack=25:release=320:makeup=1[low{i}]"
             )
-            mix_labels = ["[vo_mix]", "[amb_d]"]
+            labels.append(f"[low{i}]")
         else:
-            mix_labels = ["[vo]", "[amb]"]
-        next_index += 1
-
-    if music and music.exists():
-        inputs += ["-stream_loop", "-1", "-i", str(music)]
-        filters.append(
-            f"[{next_index}:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono,"
-            f"atrim=0:{target:.3f},volume=0.12[bgm]"
-        )
-        mix_labels.append("[bgm]")
-
-    n = len(mix_labels)
+            labels.append(f"[bed{i}]")
     filters.append(
-        "".join(mix_labels) + f"amix=inputs={n}:duration=first:dropout_transition=0:normalize=0[mix]"
+        "".join(labels) + f"amix=inputs={len(labels)}:duration=first:dropout_transition=0:normalize=0[mix]"
     )
-    filters.append("[mix]loudnorm=I=-14:TP=-1.5:LRA=11[out]")
+    filters.append(f"[mix]{LOUDNESS}[out]")
     try:
         run_ffmpeg(
             [
@@ -157,6 +150,8 @@ def mix_commentary(
                 "[out]",
                 "-t",
                 f"{target:.3f}",
+                "-ar",
+                "48000",
                 "-acodec",
                 "pcm_s16le",
                 str(dest),
@@ -177,6 +172,8 @@ def mix_commentary(
                 "[out]",
                 "-t",
                 f"{target:.3f}",
+                "-ar",
+                "48000",
                 "-acodec",
                 "pcm_s16le",
                 str(dest),

@@ -6,7 +6,26 @@ const state = {
   voices: {},
   jobStartedAt: null,
   elapsedTimer: null,
+  presets: [],
+  editorJob: null,
 };
+
+const ACTIVE = ["queued", "running"];
+
+async function api(url, options = {}) {
+  const init = { ...options };
+  if (init.json !== undefined) {
+    init.body = JSON.stringify(init.json);
+    init.headers = { "Content-Type": "application/json" };
+    delete init.json;
+  }
+  const response = await fetch(url, init);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(typeof data.detail === "string" ? data.detail : "The studio could not do that. Check the values and try again.");
+  }
+  return data;
+}
 
 async function boot() {
   const [health, catalog] = await Promise.all([
@@ -20,14 +39,16 @@ async function boot() {
   bindForm();
   bindCatalogTools();
   bindUpdateButton();
+  bindPresets();
+  await loadPresets();
   await restoreJobs();
 }
 
 async function restoreJobs() {
   const data = await fetch("/api/jobs").then((r) => r.json());
   const jobs = data.jobs || [];
-  if (!jobs.length) return;
   renderHistory(jobs);
+  if (!jobs.length) return;
   const latest = jobs[0];
   state.jobStartedAt = (latest.created_at || Date.now() / 1000) * 1000;
   document.getElementById("jobEmpty").hidden = true;
@@ -49,13 +70,18 @@ function renderHistory(jobs) {
     history.className = "history";
     root.prepend(history);
   }
+  history.hidden = !jobs.length;
   history.innerHTML = `<h3>Recent jobs</h3>` + jobs.slice(0, 8).map((job) => {
     const langs = Object.keys(job.outputs?.languages || {}).join(", ") || "—";
-    return `<button type="button" class="history-item" data-job="${job.id}">${job.id} · ${job.source_name || "video"} · ${job.status} · ${langs}</button>`;
+    return `<button type="button" class="history-item" data-job="${job.id}">${escapeHtml(job.source_name || "video")} · ${escapeHtml(job.status)} · ${escapeHtml(langs)} · ${job.id}</button>`;
   }).join("");
   history.querySelectorAll("button").forEach((button) => {
     button.addEventListener("click", async () => {
       const job = await fetch(`/api/jobs/${button.dataset.job}`).then((r) => r.json());
+      if (state.source) state.source.close();
+      state.jobId = job.id;
+      state.jobStartedAt = (job.created_at || 0) * 1000;
+      clearOutputs();
       document.getElementById("jobEmpty").hidden = true;
       document.getElementById("jobLive").hidden = false;
       paintJob(job);
@@ -332,33 +358,36 @@ function bindForm() {
   const video = document.getElementById("video");
   const drop = document.getElementById("dropZone");
   video.addEventListener("change", () => {
-    document.getElementById("fileName").textContent = video.files[0]?.name || "MP4, MOV, MKV, WEBM";
+    showFiles(video.files);
   });
   drop.addEventListener("dragover", (e) => e.preventDefault());
   drop.addEventListener("drop", (e) => {
     e.preventDefault();
     if (e.dataTransfer.files[0]) {
       video.files = e.dataTransfer.files;
-      document.getElementById("fileName").textContent = video.files[0].name;
+      showFiles(video.files);
     }
   });
   document.getElementById("jobForm").addEventListener("submit", onSubmit);
 }
 
-async function onSubmit(event) {
-  event.preventDefault();
-  const video = document.getElementById("video").files[0];
-  if (!video) return;
+function showFiles(files) {
+  const names = [...files].map((file) => file.name);
+  document.getElementById("fileName").textContent =
+    names.length > 1 ? `${names.length} videos: ${names.join(", ")}` : names[0] || "MP4, MOV, MKV, WEBM";
+}
+
+function readOptions() {
   const languages = Object.keys(state.selected);
   if (!languages.length) {
     alert("Pick at least one language.");
-    return;
+    return null;
   }
   const voices = {};
   languages.forEach((code) => {
     voices[code] = state.voices[code] || document.querySelector(`select[data-voice-for="${code}"]`)?.value;
   });
-  const options = {
+  return {
     output_format: document.querySelector("input[name=format]:checked").value,
     languages,
     voices,
@@ -369,27 +398,258 @@ async function onSubmit(event) {
     enable_vision: document.getElementById("vision").checked,
     cinematic_color: document.getElementById("cinematicColor").checked,
     transition_sfx: document.getElementById("transitionSfx").checked,
+    review_script: document.getElementById("reviewScript").checked,
+    reframe: document.getElementById("reframe").value,
+    fps: Number(document.getElementById("fps").value),
+    draft: document.getElementById("draft").checked,
+    make_thumbnails: document.getElementById("thumbnails").checked,
+    caption_color: document.getElementById("captionColor").value,
+    source_rights: document.getElementById("sourceRights").value.trim(),
+    brief: {
+      channel_notes: document.getElementById("channelNotes").value.trim(),
+      banned_phrases: splitClean(document.getElementById("bannedPhrases").value, "\n"),
+      example_scripts: splitClean(document.getElementById("exampleScripts").value, /^---+\s*$/m),
+    },
   };
-  const body = new FormData();
-  body.append("video", video);
-  body.append("options_json", JSON.stringify(options));
-  const music = document.getElementById("music").files[0];
-  if (music) body.append("music", music);
+}
 
-  const btn = document.getElementById("submitBtn");
-  btn.disabled = true;
-  try {
-    const job = await fetch("/api/jobs", { method: "POST", body }).then(async (r) => {
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.detail || "Could not start job");
-      return data;
+function splitClean(text, separator) {
+  return text.split(separator).map((part) => part.trim()).filter(Boolean);
+}
+
+function applyOptions(options) {
+  const checks = {
+    removeVocals: "remove_vocals", duck: "duck_ambient", vision: "enable_vision", cinematicColor: "cinematic_color",
+    transitionSfx: "transition_sfx", reviewScript: "review_script", draft: "draft", thumbnails: "make_thumbnails",
+  };
+  const values = {
+    style: "style", caption: "caption_style", reframe: "reframe", fps: "fps", captionColor: "caption_color",
+    sourceRights: "source_rights",
+  };
+  Object.entries(checks).forEach(([id, key]) => { document.getElementById(id).checked = Boolean(options[key]); });
+  Object.entries(values).forEach(([id, key]) => { document.getElementById(id).value = options[key] ?? ""; });
+  document.getElementById("captionColor").value = (options.caption_color || "#ffd700").toLowerCase();
+  const format = document.querySelector(`input[name=format][value="${options.output_format}"]`);
+  if (format) format.checked = true;
+  const brief = options.brief || {};
+  document.getElementById("channelNotes").value = brief.channel_notes || "";
+  document.getElementById("bannedPhrases").value = (brief.banned_phrases || []).join("\n");
+  document.getElementById("exampleScripts").value = (brief.example_scripts || []).join("\n---\n");
+  state.selected = Object.fromEntries((options.languages || []).map((code) => [code, true]));
+  state.voices = { ...state.voices, ...(options.voices || {}) };
+  renderLanguages(state.catalog);
+}
+
+function bindPresets() {
+  const select = document.getElementById("presetSelect");
+  select.addEventListener("change", () => {
+    const preset = state.presets.find((item) => item.name === select.value);
+    document.getElementById("presetDelete").disabled = !preset;
+    if (preset) applyOptions(preset.options);
+  });
+  document.getElementById("presetSave").addEventListener("click", async () => {
+    const options = readOptions();
+    if (!options) return;
+    const name = (prompt("Name this channel preset", select.value) || "").trim();
+    if (!name) return;
+    await act(async () => {
+      await api("/api/presets", { method: "PUT", json: { name, options } });
+      await loadPresets(name);
     });
-    watchJob(job.id);
+  });
+  document.getElementById("presetDelete").addEventListener("click", async () => {
+    if (!select.value || !confirm(`Delete the preset "${select.value}"?`)) return;
+    await act(async () => {
+      await api(`/api/presets/${encodeURIComponent(select.value)}`, { method: "DELETE" });
+      await loadPresets();
+    });
+  });
+}
+
+async function loadPresets(selected = "") {
+  state.presets = (await api("/api/presets")).presets;
+  const select = document.getElementById("presetSelect");
+  select.innerHTML = `<option value="">No preset</option>` + state.presets
+    .map((item) => `<option value="${escapeHtml(item.name)}">${escapeHtml(item.name)}</option>`).join("");
+  select.value = selected;
+  document.getElementById("presetDelete").disabled = !select.value;
+}
+
+async function act(work) {
+  try {
+    return await work();
   } catch (err) {
     alert(err.message);
-  } finally {
-    btn.disabled = false;
+    return undefined;
   }
+}
+
+async function onSubmit(event) {
+  event.preventDefault();
+  const videos = [...document.getElementById("video").files];
+  if (!videos.length) {
+    alert("Choose at least one source video.");
+    return;
+  }
+  const options = readOptions();
+  if (!options) return;
+  const music = document.getElementById("music").files[0];
+  const btn = document.getElementById("submitBtn");
+  const label = btn.textContent;
+  btn.disabled = true;
+  let first = null;
+  const failed = [];
+  for (const [index, video] of videos.entries()) {
+    if (videos.length > 1) btn.textContent = `Uploading ${index + 1} of ${videos.length}…`;
+    const body = new FormData();
+    body.append("video", video);
+    body.append("options_json", JSON.stringify(options));
+    if (music) body.append("music", music);
+    try {
+      const job = await api("/api/jobs", { method: "POST", body });
+      if (!first) {
+        first = job;
+        clearOutputs();
+        watchJob(job.id);
+      }
+    } catch (err) {
+      failed.push(`${video.name}: ${err.message}`);
+    }
+  }
+  btn.disabled = false;
+  btn.textContent = label;
+  await refreshHistory();
+  if (failed.length) alert(failed.join("\n"));
+}
+
+async function refreshHistory() {
+  renderHistory((await api("/api/jobs")).jobs || []);
+}
+
+function clearOutputs() {
+  document.querySelectorAll("#outputs .export-card").forEach((card) => card.remove());
+  closeEditor();
+}
+
+function renderActions(job) {
+  const root = document.getElementById("jobActions");
+  const active = ACTIVE.includes(job.status);
+  const actions = [];
+  if (active) actions.push(["cancel", "Cancel"]);
+  if (job.status === "review") actions.push(["edit", "Review script"], ["approve", "Approve and record"]);
+  if (["failed", "cancelled"].includes(job.status)) actions.push(["retry", "Continue where it stopped"]);
+  if (["completed", "failed", "cancelled"].includes(job.status)) actions.push(["edit", "Edit script"]);
+  if (!active) actions.push(["rewrite", "Write a new script"], ["delete", "Delete job"]);
+  const signature = job.id + actions.map(([name]) => name).join();
+  if (root.dataset.signature === signature) return;
+  root.dataset.signature = signature;
+  root.innerHTML = actions
+    .map(([name, text]) => `<button type="button" class="${name === "approve" || name === "retry" ? "" : "ghost"}" data-action="${name}">${text}</button>`).join("");
+  root.querySelectorAll("button").forEach((button) => {
+    button.addEventListener("click", () => act(() => jobAction(job.id, button.dataset.action)));
+  });
+}
+
+async function jobAction(jobId, action) {
+  if (action === "edit") return openEditor(jobId);
+  if (action === "delete") {
+    if (!confirm("Delete this job, its uploaded source copy and its working files? Exported videos stay in the export folder.")) return;
+    await api(`/api/jobs/${jobId}`, { method: "DELETE" });
+    clearOutputs();
+    document.getElementById("jobLive").hidden = true;
+    document.getElementById("jobEmpty").hidden = false;
+    return refreshHistory();
+  }
+  if (action === "approve" && state.editorJob === jobId) await saveEditor();
+  if (action === "rewrite" && !confirm("Replace the current script with a new one?")) return;
+  const paths = { cancel: "cancel", approve: "approve", retry: "retry", rewrite: "retry?new_script=true" };
+  await api(`/api/jobs/${jobId}/${paths[action]}`, { method: "POST" });
+  if (action !== "cancel") {
+    clearOutputs();
+    watchJob(jobId);
+  }
+}
+
+function closeEditor() {
+  state.editorJob = null;
+  const root = document.getElementById("scriptEditor");
+  root.hidden = true;
+  root.innerHTML = "";
+}
+
+async function openEditor(jobId) {
+  const { scripts } = await api(`/api/jobs/${jobId}/scripts`);
+  const entries = Object.entries(scripts);
+  if (!entries.length) throw new Error("There is no script yet.");
+  state.editorJob = jobId;
+  const root = document.getElementById("scriptEditor");
+  root.hidden = false;
+  root.innerHTML = entries.map(([code, script]) => {
+    const lang = state.catalog.languages.find((item) => item.code === code || item.iso === code);
+    const hooks = (script.hook_options || []).map((hook) =>
+      `<button type="button" class="hook-option" dir="auto">${escapeHtml(hook)}</button>`).join("");
+    const lines = script.lines.map((line) => `
+      <label class="script-line">
+        <span>${line.role === "hook" ? "Hook" : line.role === "payoff" ? "Ending" : `${formatElapsed(line.source_start)} to ${formatElapsed(line.source_end)}`}</span>
+        <textarea rows="2" dir="auto" data-role="${line.role}">${escapeHtml(line.text)}</textarea>
+        ${line.problems.length ? `<small class="problem">${escapeHtml(line.problems.join(", "))}</small>` : ""}
+      </label>`).join("");
+    return `
+      <article data-script="${escapeHtml(code)}">
+        <h3>${escapeHtml(lang?.label || code)} script</h3>
+        <label>Title <input type="text" dir="auto" data-field="title" value="${escapeHtml(script.title)}" /></label>
+        ${hooks ? `<p class="meta">Hook choices. Click one to use it.</p><div class="hooks">${hooks}</div>` : ""}
+        ${lines}
+        <label>Description <textarea rows="3" dir="auto" data-field="description">${escapeHtml(script.description)}</textarea></label>
+        <label>Tags, separated by commas <input type="text" dir="auto" data-field="tags" value="${escapeHtml(script.tags.join(", "))}" /></label>
+      </article>`;
+  }).join("") + `<div class="job-actions"><button type="button" class="ghost" data-editor="save">Save script</button><button type="button" data-editor="render">Save and render</button><button type="button" class="ghost" data-editor="close">Close</button></div>`;
+  root.querySelectorAll(".hook-option").forEach((button) => {
+    button.addEventListener("click", () => {
+      const box = button.closest("article").querySelector('textarea[data-role="hook"]');
+      if (box) box.value = button.textContent;
+    });
+  });
+  root.querySelector('[data-editor="save"]').addEventListener("click", () => act(async () => {
+    await saveEditor();
+    await openEditor(jobId);
+  }));
+  root.querySelector('[data-editor="render"]').addEventListener("click", () => act(async () => {
+    await saveEditor();
+    const job = await api(`/api/jobs/${jobId}`);
+    await api(`/api/jobs/${jobId}/${job.status === "review" ? "approve" : "retry"}`, { method: "POST" });
+    clearOutputs();
+    watchJob(jobId);
+  }));
+  root.querySelector('[data-editor="close"]').addEventListener("click", closeEditor);
+}
+
+async function saveEditor() {
+  for (const article of document.querySelectorAll("#scriptEditor article")) {
+    const field = (name) => article.querySelector(`[data-field="${name}"]`).value.trim();
+    await api(`/api/jobs/${state.editorJob}/scripts/${article.dataset.script}`, {
+      method: "PUT",
+      json: {
+        title: field("title"),
+        description: field("description"),
+        tags: splitClean(field("tags"), ","),
+        lines: [...article.querySelectorAll("textarea[data-role]")].map((box) => box.value),
+      },
+    });
+  }
+}
+
+const TIMING_LABELS = {
+  analysis: "Analyze", vision: "Vision", script: "Script", voice: "Voice", master: "Master", align: "Caption timing",
+  render: "Render", thumbnails: "Thumbnails",
+};
+
+function renderNotes(job) {
+  const warnings = document.getElementById("jobWarnings");
+  warnings.hidden = !(job.warnings || []).length;
+  warnings.innerHTML = (job.warnings || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+  document.getElementById("jobTimings").textContent = Object.entries(job.timings || {})
+    .map(([name, seconds]) => `${TIMING_LABELS[name] || name} ${seconds < 10 ? seconds.toFixed(1) : Math.round(seconds)}s`).join(" · ");
 }
 
 function watchJob(jobId) {
@@ -402,9 +662,11 @@ function watchJob(jobId) {
   state.source.onmessage = (event) => {
     const job = JSON.parse(event.data);
     paintJob(job);
-    if (job.status === "completed" || job.status === "failed") {
+    if (!ACTIVE.includes(job.status)) {
       state.source.close();
       if (job.status === "completed") paintOutputs(job);
+      if (job.status === "review") act(() => openEditor(job.id));
+      refreshHistory();
     }
   };
 }
@@ -428,6 +690,8 @@ function paintJob(job) {
   document.getElementById("progressPct").textContent = `${pct}%`;
   document.getElementById("stageLabel").textContent = `${job.status} · ${job.stage}`;
   document.getElementById("jobMessage").textContent = job.message || "";
+  renderActions(job);
+  renderNotes(job);
   const engineHit = [...(job.logs || [])].reverse().find((line) => /engine=/.test(line));
   document.getElementById("engineBadge").textContent = engineHit
     ? engineHit.split("engine=")[1].split(" ")[0]
@@ -436,7 +700,7 @@ function paintJob(job) {
       : "Engine pending";
   if (!state.jobStartedAt) state.jobStartedAt = (job.created_at || Date.now() / 1000) * 1000;
   const tick = () => {
-    const end = job.status === "completed" || job.status === "failed" ? (job.updated_at || Date.now() / 1000) * 1000 : Date.now();
+    const end = !ACTIVE.includes(job.status) ? (job.updated_at || Date.now() / 1000) * 1000 : Date.now();
     document.getElementById("elapsedTimer").textContent = formatElapsed((end - state.jobStartedAt) / 1000);
   };
   tick();
@@ -467,19 +731,22 @@ function paintOutputs(job) {
   const root = document.getElementById("outputs");
   root.querySelectorAll(".export-card").forEach((card) => card.remove());
   const empty = document.getElementById("exportsEmpty");
-  if (empty) empty.remove();
+  if (empty) empty.hidden = true;
   const langs = job.outputs?.languages || {};
   const html = Object.entries(langs).map(([lang, item]) => {
-    const long = item.long ? `<video controls src="/media/${job.id}/${lang}/long_16x9.mp4"></video><a class="download" href="/media/${job.id}/${lang}/long_16x9.mp4" download>Download 16:9</a>` : "";
-    const shorts = item.shorts ? `<video controls src="/media/${job.id}/${lang}/short_9x16.mp4"></video><a class="download" href="/media/${job.id}/${lang}/short_9x16.mp4" download>Download 9:16</a>` : "";
-    const tags = (item.tags || []).join(", ");
+    const long = item.long ? `<video controls src="/media/${job.id}/${lang}/long_16x9.mp4?v=${Math.round(job.updated_at)}"></video><a class="download" href="/media/${job.id}/${lang}/long_16x9.mp4" download>Download 16:9</a>` : "";
+    const shorts = item.shorts ? `<video controls src="/media/${job.id}/${lang}/short_9x16.mp4?v=${Math.round(job.updated_at)}"></video><a class="download" href="/media/${job.id}/${lang}/short_9x16.mp4" download>Download 9:16</a>` : "";
+    const thumbs = (item.thumbnails || []).map((_, index) =>
+      `<a href="/media/${job.id}/${lang}/thumbnail_${index + 1}.jpg" download><img src="/media/${job.id}/${lang}/thumbnail_${index + 1}.jpg?v=${Math.round(job.updated_at)}" alt="Thumbnail concept ${index + 1}" /></a>`).join("");
+    const tags = escapeHtml((item.tags || []).join(", "));
     return `
       <article class="export-card">
-        <h3>${lang.toUpperCase()} · ${item.title || "Untitled"}</h3>
+        <h3>${lang.toUpperCase()} · ${escapeHtml(item.title || "Untitled")}</h3>
         ${long}${shorts}
-        <p class="meta">${item.description || ""}</p>
+        ${thumbs ? `<div class="thumbs">${thumbs}</div>` : ""}
+        <p class="meta">${escapeHtml(item.description || "")}</p>
         <p class="meta">Tags: ${tags}</p>
-        <p class="path">${exportFolder(item)}</p>
+        <p class="path">${escapeHtml(exportFolder(item))}</p>
       </article>
     `;
   }).join("");

@@ -5,12 +5,65 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
 
 class FFmpegError(RuntimeError):
     pass
+
+
+class JobCancelled(RuntimeError):
+    """The user cancelled the running job."""
+
+
+# The studio runs one job at a time, so one flag covers its worker threads too.
+_cancel_flag = threading.Event()
+
+
+def request_cancel() -> None:
+    _cancel_flag.set()
+
+
+def clear_cancel() -> None:
+    _cancel_flag.clear()
+
+
+def raise_if_cancelled() -> None:
+    if _cancel_flag.is_set():
+        raise JobCancelled("Cancelled")
+
+
+def run_process(cmd: Sequence[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a job's child process, killing it when the job is cancelled or times out."""
+    raise_if_cancelled()
+    started = time.monotonic()
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(list(cmd), stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        try:
+            while True:
+                try:
+                    proc.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    raise_if_cancelled()
+                    if timeout and time.monotonic() - started > timeout:
+                        raise
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(
+            list(cmd),
+            proc.returncode,
+            out.read().decode("utf-8", "replace"),
+            err.read().decode("utf-8", "replace"),
+        )
 
 
 def which_ffmpeg() -> str:
@@ -28,14 +81,7 @@ def which_ffprobe() -> str:
 
 
 def run_ffmpeg(args: Sequence[str], *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
-    cmd = [which_ffmpeg(), "-hide_banner", "-y", *args]
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+    result = run_process([which_ffmpeg(), "-hide_banner", "-y", *args], timeout=timeout)
     if result.returncode != 0:
         tail = (result.stderr or result.stdout or "")[-4000:]
         raise FFmpegError(f"FFmpeg failed ({result.returncode}): {tail}")
@@ -44,7 +90,7 @@ def run_ffmpeg(args: Sequence[str], *, timeout: int | None = None) -> subprocess
 
 def run_ffprobe(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     cmd = [which_ffprobe(), "-hide_banner", *args]
-    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if result.returncode != 0:
         tail = (result.stderr or result.stdout or "")[-2000:]
         raise FFmpegError(f"ffprobe failed ({result.returncode}): {tail}")

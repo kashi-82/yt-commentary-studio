@@ -2,15 +2,25 @@
 
 from __future__ import annotations
 
+import shutil
 import threading
 import time
 import traceback
 import uuid
 from pathlib import Path
 
+from studio.cache import write_atomic
 from studio.config import settings
-from studio.pipeline import run_job
-from studio.schemas import JobOptions, JobRecord
+from studio.commentary import retime_package
+from studio.ffmpeg_tools import JobCancelled, clear_cancel, request_cancel
+from studio.pipeline import ReviewNeeded, load_script, run_job, save_script, script_path
+from studio.schemas import JobOptions, JobRecord, ScriptEdit, ScriptPackage
+
+ACTIVE = {"queued", "running"}
+
+
+class JobStateError(RuntimeError):
+    """The action does not fit the job's current state."""
 
 
 class JobStore:
@@ -18,13 +28,16 @@ class JobStore:
         self._lock = threading.RLock()
         self._jobs: dict[str, JobRecord] = {}
         self._queue: list[str] = []
+        self._running: str | None = None
         self._worker = threading.Thread(target=self._loop, name="ytcs-worker", daemon=True)
         self._stop = threading.Event()
         self._load_existing()
         self._worker.start()
 
-    def create(self, source_path: Path, source_name: str, options: JobOptions) -> JobRecord:
-        job_id = uuid.uuid4().hex[:12]
+    def create(
+        self, source_path: Path, source_name: str, options: JobOptions, *, job_id: str | None = None
+    ) -> JobRecord:
+        job_id = job_id or uuid.uuid4().hex[:12]
         now = time.time()
         job = JobRecord(
             id=job_id,
@@ -51,16 +64,111 @@ class JobStore:
             jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
             return [j.model_copy(deep=True) for j in jobs]
 
+    def cancel(self, job_id: str) -> None:
+        with self._lock:
+            job = self._need(job_id)
+            if job_id in self._queue:
+                self._queue.remove(job_id)
+                self._update(job_id, status="cancelled", stage="cancelled", message="Cancelled", log="Cancelled")
+            elif self._running == job_id:
+                request_cancel()
+                self._update(job_id, message="Cancelling", log="Cancelling")
+            elif job.status == "review":
+                self._update(job_id, status="cancelled", stage="cancelled", message="Cancelled", log="Cancelled")
+            else:
+                raise JobStateError("This job is not running.")
+
+    def retry(self, job_id: str, *, new_script: bool = False) -> None:
+        """Queue the job again. Finished steps are reused unless a new script is requested."""
+        with self._lock:
+            job = self._idle(job_id)
+            if not Path(job.source_path).exists():
+                raise JobStateError("The source video of this job is no longer on disk.")
+            fields = {}
+            if new_script:
+                for language in job.options.languages:
+                    script_path(job_id, language).unlink(missing_ok=True)
+                fields["approved"] = False
+            self._enqueue(job_id, "Queued again", **fields)
+
+    def approve(self, job_id: str) -> None:
+        with self._lock:
+            if self._need(job_id).status != "review":
+                raise JobStateError("This job is not waiting for a script review.")
+            self._enqueue(job_id, "Script approved", approved=True)
+
+    def scripts(self, job_id: str) -> dict[str, ScriptPackage]:
+        with self._lock:
+            languages = list(self._need(job_id).options.languages)
+        found = {language: load_script(job_id, language) for language in languages}
+        return {language: package for language, package in found.items() if package}
+
+    def edit_script(self, job_id: str, language: str, edit: ScriptEdit) -> ScriptPackage:
+        with self._lock:
+            job = self._idle(job_id)
+            package = load_script(job_id, language) if language in job.options.languages else None
+            if not package:
+                raise JobStateError("There is no script for this language yet.")
+            if len(edit.lines) != len(package.cues):
+                raise JobStateError("The script changed since you opened it. Reload it and try again.")
+            if not any(line.strip() for line in edit.lines):
+                raise JobStateError("The script needs at least one line.")
+            for cue, line in zip(package.cues, edit.lines):
+                cue.narration = " ".join(line.split())
+            for field in ("title", "description", "tags"):
+                value = getattr(edit, field)
+                if value is not None:
+                    setattr(package, field, value)
+            package = retime_package(package)
+            save_script(job_id, package, key="edited")
+            return package
+
+    def delete(self, job_id: str) -> None:
+        """Forget the job and its working files. Exported videos stay where they are."""
+        with self._lock:
+            job = self._idle(job_id)
+            self._jobs.pop(job_id)
+            (settings.jobs_dir / f"{job_id}.json").unlink(missing_ok=True)
+        shutil.rmtree(settings.jobs_dir / job_id, ignore_errors=True)
+        upload = settings.upload_dir / job_id
+        if upload.resolve() == Path(job.source_path).resolve().parent:
+            shutil.rmtree(upload, ignore_errors=True)
+
+    def _need(self, job_id: str) -> JobRecord:
+        job = self._jobs.get(job_id)
+        if not job:
+            raise KeyError(job_id)
+        return job
+
+    def _idle(self, job_id: str) -> JobRecord:
+        job = self._need(job_id)
+        if job.status in ACTIVE or self._running == job_id:
+            raise JobStateError("Wait for this job to stop first.")
+        return job
+
+    def _enqueue(self, job_id: str, note: str, **fields) -> None:
+        self._update(
+            job_id, status="queued", stage="queued", progress=0.0, message="Waiting to start", error=None, log=note, **fields
+        )
+        self._queue.append(job_id)
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             job_id = None
             with self._lock:
                 if self._queue:
                     job_id = self._queue.pop(0)
+                    clear_cancel()
+                    self._running = job_id
             if not job_id:
                 time.sleep(0.2)
                 continue
-            self._run(job_id)
+            try:
+                self._run(job_id)
+            finally:
+                with self._lock:
+                    self._running = None
+                    clear_cancel()
 
     def _run(self, job_id: str) -> None:
         job = self.get(job_id)
@@ -69,11 +177,20 @@ class JobStore:
         self._update(job_id, status="running", stage="starting", progress=0.02, message="Starting pipeline")
 
         def progress(stage: str, amount: float, message: str) -> None:
-            self._update(job_id, stage=stage, progress=amount, message=message, log=message)
+            self._update(
+                job_id,
+                stage=stage,
+                progress=amount,
+                message=message,
+                log=message,
+                timings=dict(live.timings),
+                warnings=list(live.warnings),
+            )
 
+        live = self.get(job_id)
+        if not live:
+            return
         try:
-            live = self.get(job_id)
-            assert live is not None
             outputs = run_job(live, progress)
             self._update(
                 job_id,
@@ -82,7 +199,23 @@ class JobStore:
                 progress=1.0,
                 message="Export complete",
                 outputs=outputs,
+                error=None,
+                timings=live.timings,
+                warnings=live.warnings,
             )
+        except ReviewNeeded:
+            self._update(
+                job_id,
+                status="review",
+                stage="review",
+                progress=0.5,
+                message="The script is ready for your review",
+                log="The script is ready for your review",
+                timings=live.timings,
+                warnings=live.warnings,
+            )
+        except JobCancelled:
+            self._update(job_id, status="cancelled", stage="cancelled", message="Cancelled", log="Cancelled")
         except Exception as exc:
             self._update(
                 job_id,
@@ -109,7 +242,7 @@ class JobStore:
 
     def _persist(self, job: JobRecord) -> None:
         path = settings.jobs_dir / f"{job.id}.json"
-        path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+        write_atomic(path, job.model_dump_json(indent=2))
 
     def _load_existing(self) -> None:
         for path in settings.jobs_dir.glob("*.json"):
@@ -117,7 +250,7 @@ class JobStore:
                 job = JobRecord.model_validate_json(path.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if job.status in {"queued", "running"}:
+            if job.status in ACTIVE:
                 job.status = "failed"
                 job.error = "Studio restarted before this job finished"
                 job.message = job.error

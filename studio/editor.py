@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
 from studio.captions import write_ass
 from studio.config import settings
 from studio.ffmpeg_tools import (
+    JobCancelled,
+    run_process,
+    which_ffmpeg,
     escape_filter_path,
     media_duration,
     run_ffmpeg,
@@ -18,10 +25,17 @@ from studio.ffmpeg_tools import (
 )
 from studio.hardware import EncoderChoice, detect_encoder
 from studio.mastering import mix_commentary
+from studio.reframe import crop_fraction, shot_centers, write_crop_commands
 from studio.schemas import EditCue, ScriptPackage, WordTiming
 
 LogFn = Callable[[str], None]
 
+CHAPTER_FADE = 0.2
+# FFmpeg filters are the bottleneck and each clip is mostly single-threaded.
+CLIP_WORKERS = min(max((os.cpu_count() or 4) // 3, 2), 5)
+CLIP_CODEC = [
+    "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", "-video_track_timescale", "90000"
+]
 BEAT_LENGTHS = (3.1, 2.7, 3.8, 4.2, 2.9, 3.5, 4.0, 2.6)
 
 
@@ -47,16 +61,26 @@ def render_language_outputs(
     fps: int | None = None,
     cinematic_color: bool = True,
     transition_sfx: bool = True,
+    reframe: str = "smart",
+    caption_color: str = "#FFD700",
+    draft: bool = False,
+    source_rights: str = "",
 ) -> dict[str, str]:
     log = log or (lambda _msg: None)
     export_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
-    encoder = detect_encoder()
+    encoder = draft_encoder(detect_encoder()) if draft else detect_encoder()
     fps = fps or settings.output_fps
     vo_duration = media_duration(commentary_wav)
     source_duration = max(source_duration, 0.4)
     cues = sync_cues_to_voice(package.cues, words, vo_duration, source_duration)
-    shots = plan_visual_shots(cues, source_duration=source_duration, vo_duration=vo_duration)
+    shots = plan_visual_shots(
+        cues,
+        source_duration=source_duration,
+        vo_duration=vo_duration,
+        words=words,
+        pace=2.6 if output_format == "shorts" else 3.4,
+    )
 
     mixed = work_dir / "mix.wav"
     mix_commentary(
@@ -84,6 +108,12 @@ def render_language_outputs(
         log=log,
     )
 
+    frozen = find_freezes(visual)
+    if frozen:
+        spots = ", ".join(f"{start:.0f}s" for start, _ in frozen[:5])
+        log(f"WARNING: the picture stands still for over 1.5 seconds at {spots}")
+    shutil.rmtree(work_dir / "clips", ignore_errors=True)
+
     outputs: dict[str, str] = {}
     script_path = export_dir / "script.txt"
     script_path.write_text(package.script, encoding="utf-8")
@@ -98,6 +128,8 @@ def render_language_outputs(
         "source_duration": source_duration,
         "voice_duration": vo_duration,
         "shots": len(shots),
+        "source_rights": source_rights,
+        "originality": originality_report(cues, shots, vo_duration, source_duration),
     }
     meta_path = export_dir / "metadata.json"
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -120,6 +152,7 @@ def render_language_outputs(
             width=lw,
             height=lh,
             karaoke="Karaoke" in caption_style,
+            highlight_color=caption_color,
         )
         long_path = export_dir / "long_16x9.mp4"
         log(f"Rendering long-form {lw}x{lh} with {encoder.video_codec}")
@@ -151,7 +184,20 @@ def render_language_outputs(
             width=sw,
             height=sh,
             karaoke=True,
+            highlight_color=caption_color,
         )
+        crop_script = None
+        if reframe == "smart":
+            stream = video_stream(source)
+            src_w, src_h = int(stream.get("width") or sw), int(stream.get("height") or sh)
+            keep = crop_fraction(src_w, src_h, sw / sh)
+            if keep < 0.97:
+                log("Choosing the 9:16 framing for each shot")
+                scaled = max(int(round(src_w * sh / src_h / 2)) * 2, sw)
+                centers = shot_centers(source, shots, keep=keep)
+                crop_script = write_crop_commands(
+                    work_dir / "reframe.cmd", shots, centers, scaled_width=scaled, width=sw
+                )
         short_path = export_dir / "short_9x16.mp4"
         log(f"Rendering Shorts {sw}x{sh} with {encoder.video_codec}")
         render_format(
@@ -165,6 +211,8 @@ def render_language_outputs(
             mode="shorts",
             encoder=encoder,
             cinematic_color=cinematic_color,
+            reframe=reframe,
+            crop_script=crop_script,
         )
         outputs["shorts"] = str(short_path)
         outputs["captions_shorts"] = str(ass_short)
@@ -188,6 +236,9 @@ def sync_cues_to_voice(
                 narration="",
             )
         ]
+    by_word = _cues_on_words(cues, words, vo_duration, source_duration)
+    if by_word:
+        return by_word
     planned = max(cues[-1].end, 0.1)
     scale = vo_duration / planned
     synced: list[EditCue] = []
@@ -213,15 +264,146 @@ def sync_cues_to_voice(
     return synced
 
 
+def _cues_on_words(
+    cues: list[EditCue], words: list[WordTiming], vo_duration: float, source_duration: float
+) -> list[EditCue] | None:
+    """Place each cue on its own spoken words. Returns None when the counts do not line up."""
+    if not words or any(cue.word_count <= 0 for cue in cues) or sum(c.word_count for c in cues) != len(words):
+        return None
+    starts = []
+    cursor = 0
+    for cue in cues:
+        starts.append(words[cursor].start)
+        cursor += cue.word_count
+    starts[0] = 0.0
+    starts.append(vo_duration)
+    placed = []
+    for index, cue in enumerate(cues):
+        src_start = min(max(cue.source_start, 0.0), max(source_duration - 0.2, 0.0))
+        placed.append(
+            cue.model_copy(
+                update={
+                    "start": starts[index],
+                    "end": max(starts[index + 1], starts[index]),
+                    "source_start": src_start,
+                    "source_end": min(max(cue.source_end, src_start + 0.25), source_duration),
+                }
+            )
+        )
+    return placed
+
+
+def _emphasis_start(cue: EditCue, words: list[WordTiming]) -> float | None:
+    """When the cue's emphasised word is spoken, if there is room for a cut on it."""
+    wanted = {"".join(ch for ch in part if ch.isalnum()).lower() for item in cue.emphasis for part in item.split()}
+    wanted.discard("")
+    for word in words:
+        if word.start < cue.start + 1.2:
+            continue
+        if word.start > cue.end - 1.2:
+            break
+        if "".join(ch for ch in word.word if ch.isalnum()).lower() in wanted:
+            return word.start
+    return None
+
+
+def _plan_story_shots(
+    cues: list[EditCue], *, source_duration: float, vo_duration: float, words: list[WordTiming], pace: float
+) -> list[EditCue]:
+    """Show each line over its own footage, cutting every few seconds and on emphasised words."""
+    shots: list[EditCue] = []
+    pans = ["right", "center", "left", "up", "center", "down"]
+    for cue in cues:
+        length = cue.end - cue.start
+        if length <= 0.04:
+            continue
+        accent = _emphasis_start(cue, words) if cue.punch_in else None
+        blocks = [(cue.start, cue.end, False)] if accent is None else [
+            (cue.start, accent, False),
+            (accent, cue.end, True),
+        ]
+        first = True
+        for block_start, block_end, accented in blocks:
+            span = block_end - block_start
+            count = max(int(round(span / pace)), 1)
+            for step in range(count):
+                start = block_start + span * step / count
+                end = block_start + span * (step + 1) / count
+                share = (start - cue.start) / length
+                src = cue.source_start + share * (cue.source_end - cue.source_start)
+                src = max(min(src, source_duration - (end - start)), 0.0)
+                punch = (accented and step == 0) or (cue.role == "hook" and first)
+                pan = "center" if punch else pans[len(shots) % len(pans)]
+                shots.append(
+                    EditCue(
+                        role=cue.role,
+                        start=start,
+                        end=end,
+                        source_start=src,
+                        source_end=min(src + (end - start), source_duration),
+                        narration=cue.narration,
+                        zoom=1.15 if punch else 1.08,
+                        pan=pan,
+                        punch_in=punch,
+                        chapter=cue.chapter if first else None,
+                    )
+                )
+                first = False
+    if shots:
+        shots[0].start = 0.0
+        shots[-1].end = vo_duration
+    return shots
+
+
+def find_freezes(video: Path, *, longest: float = 1.5) -> list[tuple[float, float]]:
+    """Still stretches in the cut. They come from still source footage or a render fault."""
+    result = run_process(
+        [which_ffmpeg(), "-hide_banner", "-i", str(video), "-vf",
+         f"fps=10,scale=320:-2,freezedetect=n=-60dB:d={longest}", "-an", "-f", "null", "-"]
+    )
+    starts = [float(x) for x in re.findall(r"freeze_start: ([\d.]+)", result.stderr)]
+    lengths = [float(x) for x in re.findall(r"freeze_duration: ([\d.]+)", result.stderr)]
+    return [(start, lengths[i] if i < len(lengths) else longest) for i, start in enumerate(starts)]
+
+
+def originality_report(
+    cues: list[EditCue], shots: list[EditCue], vo_duration: float, source_duration: float
+) -> dict[str, float | int]:
+    """Numbers a creator can check against YouTube's reused-content rules. Not a legal verdict."""
+    longest = current = 0.0
+    previous: EditCue | None = None
+    for shot in shots:
+        length = shot.end - shot.start
+        joined = previous is not None and abs(shot.source_start - (previous.source_start + previous.end - previous.start)) < 0.15
+        current = current + length if joined else length
+        longest = max(longest, current)
+        previous = shot
+    spoken = sum(max(c.end - c.start, 0.0) for c in cues if c.narration.strip())
+    return {
+        "longest_unbroken_source_seconds": round(longest, 2),
+        "narrated_share": round(min(spoken / max(vo_duration, 0.1), 1.0), 3),
+        "cuts": max(len(shots) - 1, 0),
+        "runtime_vs_source": round(vo_duration / max(source_duration, 0.1), 3),
+    }
+
+
 def plan_visual_shots(
     cues: list[EditCue],
     *,
     source_duration: float,
     vo_duration: float,
+    words: list[WordTiming] | None = None,
+    pace: float = 3.2,
 ) -> list[EditCue]:
     """Walk the full source timeline in 2.5–4.5s live beats. Never freeze a frame."""
     vo_duration = max(vo_duration, 0.4)
     source_duration = max(source_duration, 0.4)
+    if cues and words and all(cue.word_count for cue in cues):
+        story = _plan_story_shots(
+            cues, source_duration=source_duration, vo_duration=vo_duration, words=words, pace=pace
+        )
+        if story:
+            return story
     shots: list[EditCue] = []
     cursor = 0.0
     index = 0
@@ -290,25 +472,34 @@ def build_visual_timeline(
     if clip_dir.exists():
         shutil.rmtree(clip_dir)
     clip_dir.mkdir(parents=True, exist_ok=True)
-    clip_paths: list[Path] = []
     stream = video_stream(source)
     src_w = int(stream.get("width") or 1280)
     src_h = int(stream.get("height") or 720)
 
-    for index, shot in enumerate(shots):
-        target = max(shot.end - shot.start, 0.2)
+    # Work in whole frames so hundreds of cuts cannot drift away from the voice.
+    edges = [round(shot.start * fps) for shot in shots] + [max(round(duration * fps), 1)]
+
+    def render(index: int) -> Path:
+        shot = shots[index]
+        frames = max(edges[index + 1] - edges[index], 2)
+        if index + 1 < len(shots) and shots[index + 1].chapter:
+            # The crossfade eats this tail, which keeps later cuts on time.
+            frames += round(CHAPTER_FADE * fps)
         clip = clip_dir / f"clip_{index:03d}.mp4"
         _render_live_clip(
             source,
             clip,
             shot=shot,
-            target_duration=target,
+            target_duration=frames / fps,
             src_w=src_w,
             src_h=src_h,
             fps=fps,
             source_duration=source_duration,
         )
-        clip_paths.append(clip)
+        return clip
+
+    with ThreadPoolExecutor(max_workers=CLIP_WORKERS) as pool:
+        clip_paths = list(pool.map(render, range(len(shots))))
 
     _assemble_shots(clip_paths, shots, dest, fps=fps)
     actual = media_duration(dest)
@@ -365,52 +556,36 @@ def build_visual_timeline(
 
 
 def _assemble_shots(clip_paths: list[Path], shots: list[EditCue], dest: Path, *, fps: int) -> None:
-    if len(clip_paths) == 1:
-        shutil.copy2(clip_paths[0], dest)
-        return
-    chapter_cuts = [
-        index
-        for index in range(1, len(shots))
-        if shots[index].chapter or shots[index - 1].chapter
-    ]
-    if not chapter_cuts:
-        _concat_clips(clip_paths, dest)
-        return
-    # Crossfade only on chapter shifts; keep crisp cuts on ordinary beats.
-    current = clip_paths[0]
-    assembled_dir = dest.parent / "xfade"
-    assembled_dir.mkdir(parents=True, exist_ok=True)
-    for index in range(1, len(clip_paths)):
-        nxt = clip_paths[index]
-        out = assembled_dir / f"join_{index:03d}.mp4"
-        if index in chapter_cuts:
-            left = media_duration(current)
-            fade = 0.22
-            offset = max(left - fade, 0.05)
+    """Join clips without re-encoding, except the pairs around a chapter crossfade."""
+    joined: list[Path] = []
+    for index, clip in enumerate(clip_paths):
+        if joined and shots[index].chapter:
+            previous = joined.pop()
+            out = clip.with_name(f"fade_{index:03d}.mp4")
+            offset = max(media_duration(previous) - CHAPTER_FADE, 0.05)
             run_ffmpeg(
                 [
                     "-i",
-                    str(current),
+                    str(previous),
                     "-i",
-                    str(nxt),
+                    str(clip),
                     "-filter_complex",
-                    f"[0:v][1:v]xfade=transition=fade:duration={fade:.2f}:offset={offset:.3f},fps={fps},format=yuv420p[v]",
+                    f"[0:v][1:v]xfade=transition=fade:duration={CHAPTER_FADE}:offset={offset:.4f},"
+                    f"fps={fps},format=yuv420p[v]",
                     "-map",
                     "[v]",
                     "-an",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "18",
+                    *CLIP_CODEC,
                     str(out),
                 ]
             )
+            joined.append(out)
         else:
-            _concat_clips([current, nxt], out)
-        current = out
-    shutil.copy2(current, dest)
+            joined.append(clip)
+    if len(joined) == 1:
+        shutil.copy2(joined[0], dest)
+        return
+    _concat_clips(joined, dest)
 
 
 def _concat_clips(paths: list[Path], dest: Path) -> None:
@@ -420,26 +595,15 @@ def _concat_clips(paths: list[Path], dest: Path) -> None:
         escaped = str(path.resolve()).replace("\\", "/").replace("'", r"'\''")
         lines.append(f"file '{escaped}'")
     concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    run_ffmpeg(
-        [
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(concat_list),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "18",
-            "-an",
-            "-pix_fmt",
-            "yuv420p",
-            str(dest),
-        ]
-    )
+    run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(dest)])
+
+
+def draft_encoder(encoder: EncoderChoice) -> EncoderChoice:
+    if encoder.hardware:
+        args = ["-preset", "p4", "-rc", "vbr", "-cq", "24", "-b:v", "0", "-pix_fmt", "yuv420p"]
+    else:
+        args = ["-preset", "ultrafast", "-crf", "24", "-pix_fmt", "yuv420p"]
+    return replace(encoder, name=f"{encoder.name} (draft)", extra_args=args)
 
 
 def render_format(
@@ -454,11 +618,26 @@ def render_format(
     mode: str,
     encoder: EncoderChoice,
     cinematic_color: bool = True,
+    reframe: str = "center",
+    crop_script: Path | None = None,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     ass_path = escape_filter_path(ass)
     color = "eq=contrast=1.06:saturation=1.08:brightness=0.012," if cinematic_color else ""
-    if mode == "shorts":
+    captions = f"ass='{ass_path}':fontsdir='{escape_filter_path(settings.fonts_dir)}'"
+    if mode == "shorts" and reframe == "blur":
+        vf = (
+            f"split[a][b];[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},scale={width // 4}:-2,gblur=sigma=12,scale={width}:{height},"
+            f"eq=brightness=-0.10[bg];[b]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{color}fps={fps},setsar=1,{captions}"
+        )
+    elif mode == "shorts" and crop_script:
+        vf = (
+            f"sendcmd=f='{escape_filter_path(crop_script)}',scale=-2:{height},"
+            f"crop@reframe=w={width}:h={height}:x=(iw-ow)/2:y=0,{color}fps={fps},setsar=1,{captions}"
+        )
+    elif mode == "shorts":
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},"
@@ -466,7 +645,7 @@ def render_format(
             f"{color}"
             f"fps={fps},"
             f"setsar=1,"
-            f"ass='{ass_path}'"
+            f"{captions}"
         )
     else:
         vf = (
@@ -476,7 +655,7 @@ def render_format(
             f"{color}"
             f"fps={fps},"
             f"setsar=1,"
-            f"ass='{ass_path}'"
+            f"{captions}"
         )
     args = [
         "-i",
@@ -505,6 +684,8 @@ def render_format(
     ]
     try:
         run_ffmpeg(args)
+    except JobCancelled:
+        raise
     except Exception:
         if encoder.hardware:
             from studio.hardware import EncoderChoice as EC
@@ -528,6 +709,8 @@ def render_format(
                 mode=mode,
                 encoder=soft,
                 cinematic_color=cinematic_color,
+                reframe=reframe,
+                crop_script=crop_script,
             )
         raise
     return dest
@@ -561,14 +744,7 @@ def _render_live_clip(
         "-vf",
         f"{vf},trim=duration={target_duration:.3f},setpts=PTS-STARTPTS",
         "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
+        *CLIP_CODEC,
         str(dest),
     ]
     run_ffmpeg(args)
@@ -589,14 +765,7 @@ def _render_live_clip(
                 "-vf",
                 f"{vf},trim=duration={target_duration:.3f},setpts=PTS-STARTPTS",
                 "-an",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "18",
-                "-pix_fmt",
-                "yuv420p",
+                *CLIP_CODEC,
                 str(looped),
             ]
         )
@@ -634,7 +803,9 @@ def _ken_burns_filter(
         x_expr = "(iw-iw/zoom)/2"
         y_expr = "(ih-ih/zoom)/2"
     return (
-        f"scale={src_w * 2}:{src_h * 2},"
+        # zoompan emits one frame per input frame, so the input must already be at the output rate.
+        # Without this a 30 fps source plays at double speed in a 60 fps export.
+        f"scale={src_w * 2}:{src_h * 2},fps={fps},"
         f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:s={src_w}x{src_h}:fps={fps}"
     )
 
@@ -658,7 +829,7 @@ def mix_transition_sfx(mix: Path, dest: Path, shots: list[EditCue], *, duration:
         shutil.copy2(mix, dest)
         return dest
     inputs = ["-i", str(mix)]
-    filters = ["[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono[base]"]
+    filters = ["[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[base]"]
     labels = ["[base]"]
     for index, stamp in enumerate(stamps[:12], start=1):
         inputs += ["-i", str(whoosh)]

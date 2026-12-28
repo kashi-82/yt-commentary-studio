@@ -18,10 +18,24 @@ This Phase 1 MVP is built for:
 
 1. Upload a local source video.
 2. Transcribe speech, detect scene cuts, and optionally strip original narration with Demucs while keeping ambience.
-3. Summarize keyframes with Ollama `qwen2.5vl:3b` and write culturally adapted commentary plus an edit decision list with `qwen2.5:7b`.
+3. Describe keyframes and write the script with Ollama `qwen3.5:4b` (Apache 2.0). The script is planned in English, then retold in each other language. Read non-English scripts before publishing, because a model this small makes mistakes in them.
 4. Speak the script with **all 54 Kokoro-82M voices** or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown marks 🔥 Ultra-Realistic and ⭐ Top Pick voices first, and **Preview** auditions the selected voice.
-5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, ducked ambience, and ASS captions.
-6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, and `script.txt`.
+5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, per-shot 9:16 framing, ducked ambience, and ASS captions timed to the recorded voice.
+6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, `script.txt`, and three `thumbnail_*.jpg` concepts.
+
+## Working with jobs
+
+- **Batch:** drop several videos at once. They render one after another.
+- **Review:** tick *Let me review the script* to stop before recording. Edit any line, pick a hook, then approve.
+- **Edit later:** change a line in a finished job and render again. Only the changed line is recorded.
+- **Cancel and continue:** a cancelled or failed job continues from its last finished step.
+- **Presets:** save the options, voices, channel notes, banned phrases, and example scripts of each channel.
+- **Draft:** a 30 fps render for checking the cut.
+- **Delete job:** removes the job, its uploaded copy, and working files. Exported videos stay.
+- **Warnings and times:** the job panel lists every fallback that was used and how long each stage took.
+
+Analysis, scene descriptions, and recorded lines are kept in `data/cache`. `DELETE /api/cache` empties it.
+`metadata.json` has an `originality` block (longest unbroken source stretch, narrated share, cuts). It helps you judge a video against YouTube's reused-content rules. It is not a guarantee.
 
 ## Windows quickstart
 
@@ -40,7 +54,7 @@ run_windows.bat
 
 4. Open [http://localhost:8000](http://localhost:8000).
 
-The setup script creates `.venv`, installs dependencies, pulls `qwen2.5vl:3b` and `qwen2.5:7b`, downloads Kokoro weights, and runs the test suite.
+The setup script creates `.venv`, installs dependencies, pulls `qwen3.5:4b`, downloads Kokoro weights, and runs the test suite.
 
 ## Voice routing
 
@@ -67,10 +81,9 @@ Only **one** GPU model is loaded at a time. After each stage the studio unloads 
 Typical sequential occupancy on the 1660 SUPER:
 
 - Whisper `large-v3-turbo` `int8_float16` ≈ 1.5 GB
-- `qwen2.5vl:3b` ≈ 3–4 GB
-- `qwen2.5:7b` Q4 ≈ 4.5–5.5 GB
+- `qwen3.5:4b` ≈ 3.2 GB, used for both vision and script
 - Kokoro ≈ 0.3 GB
-- NVENC encode uses the encoder block, not the 7B LLM
+- NVENC encode uses the encoder block, not the language model
 
 If NVENC cannot open, renders fall back to `libx264 -crf 18`.
 
@@ -87,6 +100,8 @@ pytest -q
 ```
 
 Linux/CI uses the same pipeline with CPU Whisper fallbacks and `libx264`.
+
+To use other Ollama models, set `YTCS_OLLAMA_VISION_MODEL` and `YTCS_OLLAMA_SCRIPT_MODEL`. Check their licenses first: `qwen2.5vl:3b`, the earlier default, does not allow commercial use.
 
 ## Project layout
 

@@ -29,6 +29,16 @@ class KokoroEngine:
             return True
         return bool(language_info(language).get("kokoro_lang"))
 
+    def session(self):
+        """Hold the model across many lines; nested calls reuse it."""
+
+        def _load():
+            from kokoro_onnx import Kokoro
+
+            return Kokoro(str(settings.kokoro_model), str(settings.kokoro_voices))
+
+        return vram_manager.occupy("kokoro", _load)
+
     def synthesize(
         self,
         text: str,
@@ -40,13 +50,7 @@ class KokoroEngine:
     ) -> SynthesisResult:
         dest.parent.mkdir(parents=True, exist_ok=True)
         lang = kokoro_lang_for_voice(voice, language)
-
-        def _load():
-            from kokoro_onnx import Kokoro
-
-            return Kokoro(str(settings.kokoro_model), str(settings.kokoro_voices))
-
-        with vram_manager.occupy("kokoro", _load) as model:
+        with self.session() as model:
             samples, sample_rate = model.create(
                 text,
                 voice=voice,

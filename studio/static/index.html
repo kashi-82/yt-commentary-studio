@@ -32,10 +32,31 @@
         <h2>New export</h2>
         <form id="jobForm">
           <label class="drop" id="dropZone">
-            <input type="file" id="video" accept="video/*" required />
-            <strong>Drop a source video</strong>
+            <input type="file" id="video" accept="video/*" multiple />
+            <strong>Drop one or more source videos</strong>
             <span id="fileName">MP4, MOV, MKV, WEBM</span>
           </label>
+
+          <fieldset>
+            <legend>Channel preset</legend>
+            <div class="preset-row">
+              <select id="presetSelect" aria-label="Channel preset"><option value="">No preset</option></select>
+              <button type="button" class="ghost" id="presetSave">Save current settings</button>
+              <button type="button" class="ghost" id="presetDelete" disabled>Delete preset</button>
+            </div>
+            <details>
+              <summary>Channel voice for the script</summary>
+              <label>Channel notes
+                <textarea id="channelNotes" rows="3" placeholder="Who watches, the tone, what you always or never do"></textarea>
+              </label>
+              <label>Banned phrases, one per line
+                <textarea id="bannedPhrases" rows="2"></textarea>
+              </label>
+              <label>Example scripts you like, separated by a line with ---
+                <textarea id="exampleScripts" rows="4"></textarea>
+              </label>
+            </details>
+          </fieldset>
 
           <fieldset>
             <legend>Output format</legend>
@@ -44,6 +65,23 @@
               <label><input type="radio" name="format" value="shorts" /> Shorts 9:16</label>
               <label><input type="radio" name="format" value="both" checked /> Both</label>
             </div>
+            <div class="row options-row">
+              <label>Shorts framing
+                <select id="reframe">
+                  <option value="smart">Follow the action</option>
+                  <option value="center">Center crop</option>
+                  <option value="blur">Full frame on blurred background</option>
+                </select>
+              </label>
+              <label>Frame rate
+                <select id="fps">
+                  <option value="60">60 fps</option>
+                  <option value="30">30 fps</option>
+                </select>
+              </label>
+            </div>
+            <label class="check"><input type="checkbox" id="draft" /> Fast draft render (30 fps, lower quality)</label>
+            <label class="check"><input type="checkbox" id="thumbnails" checked /> Make 3 thumbnail concepts</label>
           </fieldset>
 
           <fieldset>
@@ -89,7 +127,14 @@
                 <option>Bold Word-Highlight Karaoke</option>
               </select>
             </label>
+            <label>Caption highlight color
+              <input type="color" id="captionColor" value="#ffd700" />
+            </label>
+            <label>Source rights note
+              <input type="text" id="sourceRights" placeholder="Own footage, license, or permission" />
+            </label>
           </div>
+          <label class="check"><input type="checkbox" id="reviewScript" /> Let me review the script before the voice is recorded</label>
 
           <fieldset>
             <legend>Audio mix</legend>
@@ -126,7 +171,11 @@
             </ol>
             <p class="stage" id="stageLabel">Queued</p>
             <p id="jobMessage"></p>
+            <div class="job-actions" id="jobActions"></div>
+            <ul class="warnings" id="jobWarnings" hidden></ul>
+            <p class="meta" id="jobTimings"></p>
           </div>
+          <section id="scriptEditor" class="script-editor" hidden></section>
           <details class="log-drawer" open>
             <summary>Live log</summary>
             <pre class="log" id="logBox"></pre>

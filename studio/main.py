@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -13,8 +16,11 @@ from fastapi.staticfiles import StaticFiles
 from studio import __version__
 from studio.config import settings
 from studio.hardware import system_report
-from studio.jobs import store
-from studio.schemas import JobOptions, PreviewRequest
+from studio.cache import cache_size, clear_cache
+from studio.jobs import JobStateError, store
+from studio.presets import delete_preset, list_presets, save_preset
+from studio.schemas import ChannelPreset, JobOptions, PreviewRequest, ScriptEdit
+from studio.script_lint import lint_lines
 from studio.voices import catalog, language_info, resolve_language, search_catalog, voices_payload
 from studio.tts.router import TTSRouter
 from studio.updater import apply_update, current_revision, update_status
@@ -209,7 +215,7 @@ async def job_events(job_id: str) -> StreamingResponse:
             if blob != last:
                 yield f"data: {blob}\n\n"
                 last = blob
-            if job.status in {"completed", "failed"}:
+            if job.status not in {"queued", "running"}:
                 break
             await asyncio.sleep(0.4)
 
@@ -233,34 +239,132 @@ async def create_job(
         raise HTTPException(400, f"Invalid options: {exc}") from exc
 
     settings.ensure_dirs()
-    temp = settings.upload_dir / f"incoming_{safe_name}"
+    # The file is in place before the job is queued, so the worker never sees a half-moved upload.
+    job_id = uuid.uuid4().hex[:12]
+    folder = settings.upload_dir / job_id
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / safe_name
+    try:
+        await _receive(video, source)
+        options.background_music = None
+        if music and music.filename:
+            music_dest = folder / f"music_{Path(music.filename).name}"
+            await _receive(music, music_dest)
+            options.background_music = str(music_dest)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return store.create(source, safe_name, options, job_id=job_id).model_dump()
+
+
+async def _receive(upload: UploadFile, dest: Path) -> None:
     size = 0
-    with temp.open("wb") as handle:
-        while True:
-            chunk = await video.read(1024 * 1024)
-            if not chunk:
-                break
+    with dest.open("wb") as handle:
+        while chunk := await upload.read(1024 * 1024):
             size += len(chunk)
             if size > settings.max_upload_bytes:
-                temp.unlink(missing_ok=True)
                 raise HTTPException(400, "File is larger than the 8 GB studio limit.")
             handle.write(chunk)
 
-    if music and music.filename:
-        music_dest = settings.upload_dir / f"music_{music.filename}"
-        with music_dest.open("wb") as handle:
-            handle.write(await music.read())
-        options.background_music = str(music_dest)
 
-    job = store.create(temp, safe_name, options)
-    final_dir = settings.upload_dir / job.id
-    final_dir.mkdir(parents=True, exist_ok=True)
-    final_path = final_dir / safe_name
-    temp.replace(final_path)
-    job.source_path = str(final_path)
-    # Persist the moved path.
-    store._update(job.id, source_path=str(final_path))
-    return store.get(job.id).model_dump()  # type: ignore[union-attr]
+@contextmanager
+def _job_errors():
+    try:
+        yield
+    except KeyError as exc:
+        raise HTTPException(404, "Job not found") from exc
+    except JobStateError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict:
+    with _job_errors():
+        store.cancel(job_id)
+    return get_job(job_id)
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: str, new_script: bool = False) -> dict:
+    with _job_errors():
+        store.retry(job_id, new_script=new_script)
+    return get_job(job_id)
+
+
+@app.post("/api/jobs/{job_id}/approve")
+def approve_job(job_id: str) -> dict:
+    with _job_errors():
+        store.approve(job_id)
+    return get_job(job_id)
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str) -> dict:
+    with _job_errors():
+        store.delete(job_id)
+    return {"ok": True}
+
+
+def _script_view(package, job) -> dict:
+    lines = [cue.narration for cue in package.cues]
+    problems = lint_lines(lines, package.language, extra_banned=job.options.brief.banned_phrases)
+    return {
+        **package.model_dump(include={"language", "title", "description", "tags", "hook_options", "thumbnail_texts"}),
+        "lines": [
+            {
+                "text": cue.narration,
+                "role": cue.role,
+                "source_start": cue.source_start,
+                "source_end": cue.source_end,
+                "problems": problems.get(index, []),
+            }
+            for index, cue in enumerate(package.cues)
+        ],
+    }
+
+
+@app.get("/api/jobs/{job_id}/scripts")
+def job_scripts(job_id: str) -> dict:
+    with _job_errors():
+        packages = store.scripts(job_id)
+    job = store.get(job_id)
+    return {"scripts": {language: _script_view(package, job) for language, package in packages.items()}}
+
+
+@app.put("/api/jobs/{job_id}/scripts/{language}")
+def edit_job_script(job_id: str, language: str, edit: ScriptEdit) -> dict:
+    with _job_errors():
+        package = store.edit_script(job_id, language, edit)
+    return _script_view(package, store.get(job_id))
+
+
+@app.get("/api/presets")
+def get_presets() -> dict:
+    return {"presets": [preset.model_dump() for preset in list_presets()]}
+
+
+@app.put("/api/presets")
+def put_preset(preset: ChannelPreset) -> dict:
+    return save_preset(preset).model_dump()
+
+
+@app.delete("/api/presets/{name}")
+def remove_preset(name: str) -> dict:
+    if not delete_preset(name):
+        raise HTTPException(404, "Preset not found")
+    return {"ok": True}
+
+
+@app.get("/api/cache")
+def get_cache() -> dict:
+    return {"bytes": cache_size()}
+
+
+@app.delete("/api/cache")
+def delete_cache() -> dict:
+    if any(job.status == "running" for job in store.list()):
+        raise HTTPException(409, "A render is running. Wait for it to finish before clearing the cache.")
+    return {"freed": clear_cache()}
 
 
 @app.get("/media/{job_id}/{language}/{name}")

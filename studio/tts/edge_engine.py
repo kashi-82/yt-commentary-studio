@@ -62,7 +62,11 @@ def _speed_to_rate(speed: float) -> str:
 async def _synthesize_mp3(text: str, voice: str, dest: Path, rate: str) -> list[WordTiming]:
     import edge_tts
 
-    communicate = edge_tts.Communicate(text, voice, rate=rate)
+    try:
+        # edge-tts 7 sends sentence timings unless word timings are requested.
+        communicate = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
+    except TypeError:
+        communicate = edge_tts.Communicate(text, voice, rate=rate)
     words: list[WordTiming] = []
     with dest.open("wb") as handle:
         async for chunk in communicate.stream():

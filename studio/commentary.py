@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import base64
-import json
+import io
 import re
 from pathlib import Path
 from typing import Any, Callable
 
-import httpx
-
+from studio import llm
 from studio.config import settings
-from studio.schemas import AnalysisResult, EditCue, SceneCut, ScriptPackage
+from studio.ffmpeg_tools import JobCancelled
+from studio.schemas import AnalysisResult, EditCue, SceneCut, ScriptBrief, ScriptPackage
+from studio.script_lint import SCRIPT_RANGES, lint_lines, score_hook
 from studio.voices import iso_of, language_info
 from studio.vram import unload_ollama, vram_manager
 
@@ -32,47 +32,76 @@ def build_commentary(
     language: str,
     style: str,
     enable_vision: bool = True,
+    brief: ScriptBrief | None = None,
     log: LogFn | None = None,
 ) -> ScriptPackage:
     log = log or (lambda _msg: None)
-    scenes = list(analysis.scenes)
-    if enable_vision:
+    if enable_vision and any(not scene.summary for scene in analysis.scenes):
         log("Running Ollama vision pass on scene keyframes")
-        scenes = summarize_scenes(scenes, log=log)
-        analysis.scenes = scenes
+        analysis.scenes = summarize_scenes(list(analysis.scenes), log=log)
 
     log(f"Writing {language} {style} script")
-    package = generate_script(analysis, language=language, style=style, log=log)
+    package = generate_script(analysis, language=language, style=style, brief=brief, log=log)
     if not package.cues:
         package.cues = build_fallback_cues(analysis, package)
-    package = ensure_coverage(package, analysis, language=language, style=style, log=log)
+    coverage = script_coverage(package, analysis)
+    log(f"Commentary covers {coverage:.0%} of {analysis.duration:.1f}s source")
     return package
+
+
+def pick_vision_scenes(scenes: list[SceneCut], *, per_minute: float = 6.0, floor: int = 12) -> list[int]:
+    """Choose which scenes earn a caption: all of them for short clips, an even spread for long ones."""
+    usable = [i for i, s in enumerate(scenes) if s.keyframe and Path(s.keyframe).exists()]
+    if not usable:
+        return []
+    duration = max(scenes[-1].end - scenes[0].start, 1.0)
+    limit = max(int(duration / 60.0 * per_minute), floor)
+    if len(usable) <= limit:
+        return usable
+    # One pick per equal time slot, preferring the longest scene that starts in it.
+    slot = duration / limit
+    best: dict[int, int] = {}
+    for i in usable:
+        key = min(int((scenes[i].start - scenes[0].start) / slot), limit - 1)
+        if key not in best or _span(scenes[i]) > _span(scenes[best[key]]):
+            best[key] = i
+    return sorted(best.values())
+
+
+def _span(scene: SceneCut) -> float:
+    return scene.end - scene.start
 
 
 def summarize_scenes(scenes: list[SceneCut], *, log: LogFn | None = None) -> list[SceneCut]:
     log = log or (lambda _msg: None)
     if not _ollama_ready():
-        log("Ollama is offline; using visual placeholders")
-        for scene in scenes:
-            scene.summary = scene.summary or f"Scene {scene.index + 1} from {scene.start:.1f}s to {scene.end:.1f}s"
+        log("WARNING: Ollama is offline, so the script will be written without looking at the video")
         return scenes
-
-    def _load():
-        return settings.ollama_vision_model
-
-    updated: list[SceneCut] = []
-    with vram_manager.occupy(f"ollama:{settings.ollama_vision_model}", _load, unloader=lambda _m: unload_ollama(settings.ollama_vision_model)):
-        for scene in scenes:
-            summary = scene.summary
-            if scene.keyframe and Path(scene.keyframe).exists():
-                try:
-                    summary = _vision_caption(Path(scene.keyframe), scene)
-                except Exception as exc:
-                    log(f"Vision caption failed for scene {scene.index}: {exc}")
-                    summary = summary or f"Visual beat {scene.index + 1}"
-            scene.summary = summary or f"Visual beat {scene.index + 1}"
-            updated.append(scene)
-    return updated
+    model = settings.ollama_vision_model
+    picks = pick_vision_scenes(scenes)
+    failed = 0
+    with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
+        for count, index in enumerate(picks, start=1):
+            scene = scenes[index]
+            if scene.summary:
+                continue
+            log(f"Looking at scene {count}/{len(picks)}")
+            try:
+                scene.summary = _vision_caption(Path(scene.keyframe), scene)
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                failed += 1
+                log(f"Vision caption failed for scene {index}: {exc}")
+    if failed:
+        log(f"WARNING: {failed} of {len(picks)} scenes could not be described")
+    # Scenes that were skipped borrow the nearest description so the writer has context.
+    known = [i for i in picks if scenes[i].summary]
+    for index, scene in enumerate(scenes):
+        if not scene.summary and known:
+            nearest = min(known, key=lambda i: abs(i - index))
+            scene.summary = scenes[nearest].summary
+    return scenes
 
 
 WORDS_PER_SECOND = {
@@ -201,28 +230,29 @@ def generate_script(
     *,
     language: str,
     style: str,
+    brief: ScriptBrief | None = None,
     log: LogFn | None = None,
 ) -> ScriptPackage:
     log = log or (lambda _msg: None)
-    if _ollama_ready():
-        def _load():
-            return settings.ollama_script_model
-
+    if not has_material(analysis):
+        # A model with nothing to go on invents a story, which is worse than a plain template.
+        log("WARNING: nothing is known about this video (no scene descriptions and no speech); used a basic template script")
+    elif _ollama_ready():
+        model = settings.ollama_script_model
         try:
-            with vram_manager.occupy(
-                f"ollama:{settings.ollama_script_model}",
-                _load,
-                unloader=lambda _m: unload_ollama(settings.ollama_script_model),
-            ):
-                parsed = _ollama_script_chunked(analysis, language=language, style=style, log=log)
-            if parsed:
-                return parsed
-            log("Ollama JSON parse failed; using structured fallback script")
+            with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
+                return write_story(analysis, language=language, style=style, brief=brief or ScriptBrief(), log=log)
+        except JobCancelled:
+            raise
         except Exception as exc:
-            log(f"Ollama script generation failed ({exc}); using fallback")
+            log(f"WARNING: script model failed ({exc}); used a basic template script instead")
     else:
-        log("Ollama is offline; writing a structured fallback commentary script")
+        log("WARNING: Ollama is offline; used a basic template script instead")
     return fallback_script(analysis, language=language, style=style)
+
+
+def has_material(analysis: AnalysisResult) -> bool:
+    return any(s.summary for s in analysis.scenes) or any(t.words for t in analysis.transcript)
 
 
 def fallback_script(analysis: AnalysisResult, *, language: str, style: str) -> ScriptPackage:
@@ -317,7 +347,7 @@ def build_fallback_cues(analysis: AnalysisResult, package: ScriptPackage) -> lis
                 punch_in=(i == 0 or i % 4 == 0),
                 emphasis=[w for w in line.split() if len(w) > 5][:3],
                 chapter=f"Part {i + 1}" if i == 0 or i % 3 == 0 else None,
-                lower_third=(scene.summary or "")[:48] or None,
+                lower_third=None,
             )
         )
         cursor += dur
@@ -333,206 +363,500 @@ def build_fallback_cues(analysis: AnalysisResult, package: ScriptPackage) -> lis
     return cues
 
 
-def ensure_coverage(
-    package: ScriptPackage,
-    analysis: AnalysisResult,
-    *,
-    language: str,
-    style: str,
-    log: LogFn | None = None,
-) -> ScriptPackage:
-    log = log or (lambda _msg: None)
-    coverage = script_coverage(package, analysis)
-    if coverage >= 0.75 and package.cues:
-        log(f"Commentary coverage {coverage:.0%} of {analysis.duration:.1f}s source")
-        return package
-    log(f"Coverage {coverage:.0%} is below 75%; expanding commentary across remaining scenes")
-    filler = fallback_script(analysis, language=language, style=style)
-    if spoken_units(package.script, language) < spoken_units(filler.script, language):
-        package.script = f"{package.script} {filler.script}".strip()
-        package.beats = list(package.beats) + list(filler.beats)
-        if not package.hook:
-            package.hook = filler.hook
-    package.cues = build_fallback_cues(analysis, package)
-    log(f"Expanded commentary coverage to {script_coverage(package, analysis):.0%}")
-    return package
-
-
 def _ollama_ready() -> bool:
-    try:
-        response = httpx.get(f"{settings.ollama_url}/api/tags", timeout=1.5)
-        return response.status_code == 200
-    except Exception:
-        return False
+    return llm.ollama_ready()
 
 
 def _vision_caption(image: Path, scene: SceneCut) -> str:
-    payload = {
-        "model": settings.ollama_vision_model,
-        "prompt": (
-            "Describe this video frame in two compact sentences for a documentary editor. "
-            "Name the subject, action, setting, and any on-screen text. "
-            f"Scene window: {scene.start:.2f}-{scene.end:.2f}s."
-        ),
-        "images": [base64.b64encode(image.read_bytes()).decode("ascii")],
-        "stream": False,
-        "keep_alive": 0,
-    }
-    response = httpx.post(f"{settings.ollama_url}/api/generate", json=payload, timeout=120.0)
-    response.raise_for_status()
-    return (response.json().get("response") or "").strip()
+    from PIL import Image
 
-
-def _ollama_script_chunked(
-    analysis: AnalysisResult,
-    *,
-    language: str,
-    style: str,
-    log: LogFn | None = None,
-) -> ScriptPackage | None:
-    log = log or (lambda _msg: None)
-    scenes = _scene_windows(analysis)
-    chunks = _chunk_scenes(scenes, window=45.0)
-    packages: list[ScriptPackage] = []
-    for index, chunk in enumerate(chunks):
-        log(f"Writing commentary window {index + 1}/{len(chunks)} ({chunk[0].start:.1f}-{chunk[-1].end:.1f}s)")
-        raw = _ollama_script(analysis, language=language, style=style, scenes=chunk, window_index=index)
-        parsed = _parse_script_json(raw, language=language, style=style, analysis=analysis)
-        if parsed:
-            packages.append(parsed)
-    if not packages:
-        return None
-    merged = packages[0]
-    for extra in packages[1:]:
-        merged.script = f"{merged.script} {extra.script}".strip()
-        merged.beats.extend(extra.beats)
-        merged.cues.extend(extra.cues)
-        if extra.title and merged.title == "Untitled commentary":
-            merged.title = extra.title
-    if not merged.cues:
-        merged.cues = build_fallback_cues(analysis, merged)
-    return merged
-
-
-def _ollama_script(
-    analysis: AnalysisResult,
-    *,
-    language: str,
-    style: str,
-    scenes: list[SceneCut] | None = None,
-    window_index: int = 0,
-) -> str:
-    lang_label = language_info(language).get("label", language)
-    window = scenes or analysis.scenes
-    scene_lines = [
-        f"- {s.start:.2f}-{s.end:.2f}s: {s.summary or 'untitled scene'}"
-        for s in window
-    ]
-    window_start = window[0].start if window else 0.0
-    window_end = window[-1].end if window else analysis.duration
-    transcript = _transcript_for_window(analysis, window_start, window_end) or analysis.full_text[:4000] or "(no speech detected)"
-    target_words = target_word_count(max(window_end - window_start, 1.0), language)
-    hook_line = (
-        "Open with a 3-5 second curiosity/stakes hook."
-        if window_index == 0
-        else "Continue the narration from the previous window without repeating the hook."
+    with Image.open(image) as frame:
+        frame = frame.convert("RGB")
+        frame.thumbnail((settings.vision_max_side, settings.vision_max_side))
+        buffer = io.BytesIO()
+        frame.save(buffer, "JPEG", quality=88)
+    text = llm.generate(
+        settings.ollama_vision_model,
+        "In one or two plain sentences, say exactly what is happening in this video frame: who or what, "
+        "the action, the tool in use and what it does to the material. Name only what is clearly visible; do not guess. "
+        "Ignore watermarks. Do not mention the frame, image or camera.",
+        images=[buffer.getvalue()],
+        temperature=0.1,
+        num_predict=90,
     )
-    prompt = f"""
-You are a senior YouTube commentary writer. Write ORIGINAL {lang_label} narration.
-Do NOT literally translate. Adapt culture, idioms, and spoken rhythm for native {lang_label} viewers.
-Style: {style} ({STYLE_GUIDE.get(style, style)}).
-{hook_line}
-Cover EVERY scene in this window from {window_start:.2f}s to {window_end:.2f}s.
-Write about {target_words} spoken words so the narration lasts as long as this footage.
-Never summarize the whole video in two sentences.
-Return ONLY valid JSON with keys:
-hook, script, beats (array of spoken paragraphs), title, description, tags (array),
-cues (array of objects with start, end, source_start, source_end, narration, zoom, pan,
-punch_in, emphasis, chapter, lower_third).
-Cue start/end are commentary timeline seconds. source_start/source_end refer to the original video.
-zoom is 1.04-1.18. pan is left|right|up|down|center.
-
-SOURCE DURATION: {analysis.duration:.2f}
-WINDOW: {window_start:.2f}-{window_end:.2f}
-TRANSCRIPT:
-{transcript}
-
-SCENES:
-{chr(10).join(scene_lines) or "- full video"}
-""".strip()
-    payload = {
-        "model": settings.ollama_script_model,
-        "prompt": prompt,
-        "stream": False,
-        "keep_alive": 0,
-        "format": "json",
-        "options": {"temperature": 0.7, "num_ctx": 4096},
-    }
-    response = httpx.post(f"{settings.ollama_url}/api/generate", json=payload, timeout=180.0)
-    response.raise_for_status()
-    return (response.json().get("response") or "").strip()
+    return " ".join(text.split())
 
 
-def _parse_script_json(
-    raw: str,
+OUTLINE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "angle": {"type": "string"},
+        "payoff": {"type": "string"},
+        "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
+        "hooks": {"type": "array", "items": {"type": "string"}, "minItems": 5, "maxItems": 5},
+        "title": {"type": "string"},
+        "description": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+        "thumbnail_texts": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3},
+    },
+    "required": ["angle", "payoff", "facts", "hooks", "title", "description", "tags", "thumbnail_texts"],
+}
+
+BEATS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "beats": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "scene": {"type": "integer"},
+                    "text": {"type": "string"},
+                    "emphasis": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+                },
+                "required": ["scene", "text", "emphasis"],
+            },
+        },
+        "label": {"type": "string"},
+    },
+    "required": ["beats", "label"],
+}
+
+REWRITE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "lines": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "text": {"type": "string"}},
+                "required": ["id", "text"],
+            },
+        }
+    },
+    "required": ["lines"],
+}
+
+REGISTER = {
+    "en": "Use contractions and short clauses, the way a sharp friend explains something.",
+    "es": "Usa español hablado natural, con frases cortas. Trata al espectador de tú.",
+    "ur": "روزمرہ کی بول چال والی اردو لکھیں۔ ہندی کے الفاظ کی جگہ اردو کے عام الفاظ استعمال کریں۔",
+    "hi": "बोलचाल की हिंदी लिखें। आम अंग्रेज़ी शब्द देवनागरी में चल सकते हैं।",
+    "ar": "اكتب بعربية فصحى سهلة ومحكية بجمل قصيرة.",
+}
+
+
+LOCALIZE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "lines": REWRITE_SCHEMA["properties"]["lines"],
+        "hooks": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+        "title": {"type": "string"},
+        "description": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+        "thumbnail_texts": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3},
+    },
+    "required": ["lines", "hooks", "title", "description", "tags", "thumbnail_texts"],
+}
+
+
+def _exactly(schema: dict[str, Any], field: str, count: int) -> dict[str, Any]:
+    """Force the list length, so the model cannot skip or merge moments."""
+    fields = dict(schema["properties"])
+    fields[field] = {**fields[field], "minItems": count, "maxItems": count}
+    return {**schema, "properties": fields}
+
+
+def _native_only(text: str, language: str) -> str:
+    """Drop the English glosses in brackets that the model likes to add after a translated term."""
+    if iso_of(language) in SCRIPT_RANGES:
+        text = re.sub(r"\s*\([A-Za-z][^)]*\)", "", text)
+    return " ".join(text.split())
+
+
+def localize_story(
+    master: ScriptPackage, *, language: str, brief: ScriptBrief | None = None, log: LogFn | None = None
+) -> ScriptPackage:
+    """Retell a finished English script in another language, line by line.
+
+    Small local models plan far better in English, so the facts and the order come from there.
+    """
+    log = log or (lambda _msg: None)
+    brief = brief or ScriptBrief()
+    label = language_info(language).get("label", language)
+    rules = "\n".join(
+        line
+        for line in (
+            f"You are a native {label} narrator. Retell this English narration in natural spoken {label}.",
+            REGISTER.get(iso_of(language), ""),
+            "Keep every fact and the order. Do not add claims. Say it the way a local would, not word for word.",
+            f"Write everything in the normal {label} script. Keep a common English tool name only if locals use it, "
+            "spelled in that script.",
+            f"Channel voice: {brief.channel_notes[:600]}" if brief.channel_notes else "",
+        )
+        if line
+    )
+    model = settings.ollama_script_model
+    package = master.model_copy(deep=True, update={"language": language})
+    log(f"Retelling the script in {label}")
+    with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
+        texts = [cue.narration for cue in package.cues]
+        size = 14
+        for offset in range(0, len(texts), size):
+            batch = texts[offset : offset + size]
+            listing = "\n".join(f"[{i}] {text}" for i, text in enumerate(batch))
+            extra = (
+                f"""
+TITLE: {master.title}
+DESCRIPTION: {master.description}
+HOOK OPTIONS: {" | ".join(master.hook_options)}
+THUMBNAIL TEXTS: {" | ".join(master.thumbnail_texts)}
+TAGS: {", ".join(master.tags)}"""
+                if offset == 0
+                else ""
+            )
+            schema = LOCALIZE_SCHEMA if offset == 0 else REWRITE_SCHEMA
+            data = llm.generate_json(
+                model,
+                f"{rules}\n\nReturn one line per number, with the same id.\n\nLINES:\n{listing}\n{extra}",
+                _exactly(schema, "lines", len(batch)),
+                temperature=0.3,
+                num_predict=3500,
+            )
+            for order, item in enumerate(data["lines"]):
+                text = _native_only(str(item.get("text") or ""), language)
+                if not text:
+                    raise ValueError("a line came back empty")
+                texts[offset + order] = text
+            if offset == 0:
+                clean = lambda name: [t for t in (_native_only(str(x), language) for x in data.get(name) or []) if t]
+                package.title = (_native_only(str(data.get("title") or ""), language) or master.title)[:95]
+                package.description = _native_only(str(data.get("description") or ""), language) or master.description
+                package.hook_options = clean("hooks")
+                package.tags = list(dict.fromkeys(tag.lstrip("#").strip() for tag in clean("tags")))
+                package.thumbnail_texts = clean("thumbnail_texts")
+        texts = _repair_lines(texts, rules=rules, language=language, brief=brief, log=log)
+    for cue, text in zip(package.cues, texts):
+        cue.narration = text
+        # The English emphasis words do not exist in the new line.
+        cue.emphasis = []
+    return retime_package(package)
+
+
+def _voice_rules(language: str, style: str, brief: ScriptBrief) -> str:
+    label = language_info(language).get("label", language)
+    lines = [
+        f"Write ORIGINAL spoken narration in {label}. Never translate word for word from English.",
+        f"Style: {style} ({STYLE_GUIDE.get(style, style)}).",
+        REGISTER.get(iso_of(language), ""),
+        "Tie each line to what is happening on screen, then add what the picture does not say: why it is done, "
+        "what it prevents, or what comes next.",
+        "Stay true to the material below. Never contradict it, and never invent failures, accidents, names, numbers or quotes.",
+        "No greetings, no hype, no talk of the video, scene or camera. Vary sentence length. Statements beat questions.",
+    ]
+    if brief.channel_notes:
+        lines.append(f"Channel voice: {brief.channel_notes[:600]}")
+    if brief.banned_phrases:
+        lines.append("Never use: " + "; ".join(brief.banned_phrases[:30]))
+    if brief.example_scripts:
+        lines.append("Match the tone of these examples, not their content:")
+        lines.extend(f"---\n{item[:700]}" for item in brief.example_scripts[:2])
+    return "\n".join(line for line in lines if line)
+
+
+def _evenly(items: list[Any], limit: int) -> list[Any]:
+    if len(items) <= limit:
+        return items
+    return [items[int(i * len(items) / limit)] for i in range(limit)]
+
+
+def write_story(
+    analysis: AnalysisResult,
     *,
     language: str,
     style: str,
-    analysis: AnalysisResult,
-) -> ScriptPackage | None:
-    data = _extract_json(raw)
-    if not data:
-        return None
-    cues = []
-    for item in data.get("cues") or []:
-        try:
-            cues.append(
-                EditCue(
-                    start=float(item.get("start", 0)),
-                    end=float(item.get("end", 0)),
-                    source_start=float(item.get("source_start", 0)),
-                    source_end=float(item.get("source_end", analysis.duration)),
-                    narration=str(item.get("narration") or ""),
-                    zoom=float(item.get("zoom") or 1.08),
-                    pan=str(item.get("pan") or "center"),
-                    punch_in=bool(item.get("punch_in")),
-                    emphasis=list(item.get("emphasis") or []),
-                    chapter=item.get("chapter"),
-                    lower_third=item.get("lower_third"),
-                )
+    brief: ScriptBrief,
+    log: LogFn,
+) -> ScriptPackage:
+    """Outline first, then one call per 45-second window, then fix only the weak lines."""
+    model = settings.ollama_script_model
+    rules = _voice_rules(language, style, brief)
+    scenes = _scene_windows(analysis)
+    duration = max(analysis.duration, 1.0)
+
+    log("Planning the angle and hooks")
+    overview = "\n".join(f"- {s.start:.0f}s: {s.summary}" for s in _evenly([s for s in scenes if s.summary], 40))
+    speech = "\n".join(f"- {t.start:.0f}s: {t.text}" for t in _evenly([t for t in analysis.transcript if t.words], 60))
+    outline = llm.generate_json(
+        model,
+        f"""You plan YouTube commentary that keeps people watching.
+{rules}
+
+First work out what is being done from start to finish and what the result is.
+angle: one sentence on what makes this result worth watching. It must be true of the moments listed below.
+payoff: the finished result shown at the end. facts: what is done, in order, each with its practical reason.
+hooks: 5 different spoken hooks of 8-18 words. Each names the real object or action and makes the viewer want the result.
+title: under 70 characters, names the subject. thumbnail_texts: three options of 2-4 words. tags: search terms.
+
+LENGTH: {duration:.0f} seconds
+WHAT HAPPENS:
+{overview[:6000] or "- no visual notes"}
+ORIGINAL SPEECH:
+{speech[:6000] or "- none"}""",
+        OUTLINE_SCHEMA,
+        temperature=0.6,
+        num_predict=1100,
+    )
+    hooks = [h.strip() for h in outline.get("hooks") or [] if str(h).strip()]
+    ranked = sorted(hooks, key=lambda h: score_hook(h, language, extra_banned=brief.banned_phrases), reverse=True)
+    hook = ranked[0] if ranked else _localized_hook(language, _topic_from_analysis(analysis), style)
+
+    beats: list[dict[str, Any]] = []
+    chunks = _chunk_scenes(scenes, window=45.0)
+    for index, chunk in enumerate(chunks):
+        log(f"Writing part {index + 1}/{len(chunks)} ({chunk[0].start:.0f}-{chunk[-1].end:.0f}s)")
+        beats.extend(
+            _write_window(
+                analysis,
+                chunk,
+                rules=rules,
+                outline=outline,
+                hook=hook,
+                previous=beats[-1]["text"] if beats else hook,
+                first=index == 0,
+                last=index == len(chunks) - 1,
+                language=language,
+                chapter=len(chunks) > 1,
             )
-        except Exception:
-            continue
-    script = str(data.get("script") or data.get("hook") or "").strip()
-    if not script:
-        return None
-    return ScriptPackage(
+        )
+    if not beats:
+        raise ValueError("the model returned no narration")
+
+    lines = _repair_lines([hook, *[b["text"] for b in beats]], rules=rules, language=language, brief=brief, log=log)
+    hook = lines[0]
+    for beat, text in zip(beats, lines[1:]):
+        beat["text"] = text
+    return _package_from_beats(
+        analysis, language=language, style=style, outline=outline, hook=hook, hooks=ranked, beats=beats
+    )
+
+
+def _write_window(
+    analysis: AnalysisResult,
+    chunk: list[SceneCut],
+    *,
+    rules: str,
+    outline: dict[str, Any],
+    hook: str,
+    previous: str,
+    first: bool,
+    last: bool,
+    language: str,
+    chapter: bool,
+) -> list[dict[str, Any]]:
+    start, end = chunk[0].start, chunk[-1].end
+    target = target_word_count(end - start, language)
+    # The hook is spoken too, so the first window gets fewer words.
+    if first:
+        target = max(target - spoken_units(hook, language), 10)
+    groups = _group_scenes(chunk, language)
+    spoken = " ".join(
+        t.text for t in analysis.transcript if t.words and t.end >= start and t.start <= end
+    )
+    scene_lines = "\n".join(
+        f"[{i}] about {max(int((g[-1].end - g[0].start) / max(end - start, 0.1) * target), 5)} words: "
+        + " Then: ".join(dict.fromkeys(s.summary for s in g if s.summary))[:420]
+        for i, g in enumerate(groups)
+    )
+    ending = (
+        f"The last beat must deliver the payoff: {outline.get('payoff')}. End on a complete thought, no call to subscribe."
+        if last
+        else "End this part with a reason to keep watching."
+    )
+    prompt = f"""You write the narration for part of a YouTube video.
+{rules}
+
+ANGLE: {outline.get("angle")}
+FACTS: {"; ".join(str(f) for f in outline.get("facts") or [])[:900]}
+The line just spoken was: "{previous}"
+Continue from it without repeating it.
+
+Write exactly {len(groups)} beats, one per numbered moment, in order. scene = its number.
+Every beat is one or two complete sentences about its own moment.
+Total about {target} words. emphasis: one or two words copied from that beat. label: a 2-4 word chapter name.
+{ending}
+
+MOMENTS:
+{scene_lines}
+ORIGINAL SPEECH HERE:
+{spoken[:2500] or "none"}"""
+
+    best: list[dict[str, Any]] = []
+    for attempt in range(2):
+        extra = "" if attempt == 0 else f"\nThe last draft was too short. Reach {target} words by explaining more, not by padding."
+        data = llm.generate_json(
+            settings.ollama_script_model,
+            prompt + extra,
+            _exactly(BEATS_SCHEMA, "beats", len(groups)),
+            temperature=0.6,
+            num_predict=min(400 + target * 5, 1800),
+        )
+        draft = []
+        for order, item in enumerate(data.get("beats") or []):
+            text = " ".join(str(item.get("text") or "").split())
+            if not text or order >= len(groups):
+                continue
+            group = groups[order]
+            known = {w.strip(".,;:!?").lower() for w in text.split()}
+            draft.append(
+                {
+                    "text": text,
+                    "source_start": group[0].start,
+                    "source_end": group[-1].end,
+                    "emphasis": [
+                        str(w).strip(".,;:!? ") for w in item.get("emphasis") or [] if str(w).strip(".,;:!? ").lower() in known
+                    ][:2],
+                    "chapter": None,
+                }
+            )
+        if draft and chapter:
+            draft[0]["chapter"] = str(data.get("label") or "").strip()[:36] or None
+        if draft:
+            draft[-1]["source_end"] = end
+        if _units(draft, language) > _units(best, language):
+            best = draft
+        if _units(best, language) >= target * 0.75:
+            break
+    return best
+
+
+def _units(beats: list[dict[str, Any]], language: str) -> int:
+    return sum(spoken_units(b["text"], language) for b in beats)
+
+
+def _group_scenes(chunk: list[SceneCut], language: str, minimum: float = 3.2) -> list[list[SceneCut]]:
+    """Join quick cuts so every beat has room for a full spoken sentence."""
+    groups: list[list[SceneCut]] = []
+    for scene in chunk:
+        if groups and groups[-1][-1].end - groups[-1][0].start < minimum:
+            groups[-1].append(scene)
+        else:
+            groups.append([scene])
+    if len(groups) > 1 and groups[-1][-1].end - groups[-1][0].start < minimum:
+        groups[-2].extend(groups.pop())
+    return groups
+
+
+def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptBrief, log: LogFn) -> list[str]:
+    problems = lint_lines(lines, language, extra_banned=brief.banned_phrases)
+    if not problems:
+        return lines
+    log(f"Rewriting {len(problems)} weak line(s)")
+    fixed = list(lines)
+    items = sorted(problems.items())
+    for offset in range(0, len(items), 12):
+        batch = items[offset : offset + 12]
+        listing = "\n".join(f'[{i}] {lines[i]}\n    fix: {"; ".join(reasons)}' for i, reasons in batch)
+        try:
+            data = llm.generate_json(
+                settings.ollama_script_model,
+                f"{rules}\n\nRewrite each line to fix its problem. Keep the meaning, language and length. "
+                f"Return the same id for each.\n\n{listing}",
+                REWRITE_SCHEMA,
+                temperature=0.6,
+                num_predict=1200,
+            )
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            log(f"Rewrite pass skipped: {exc}")
+            break
+        allowed = {i for i, _ in batch}
+        for item in data.get("lines") or []:
+            index = item.get("id")
+            text = " ".join(str(item.get("text") or "").split())
+            if index not in allowed or not text:
+                continue
+            trial = list(fixed)
+            trial[index] = text
+            before = len(lint_lines(fixed, language, extra_banned=brief.banned_phrases).get(index, []))
+            after = len(lint_lines(trial, language, extra_banned=brief.banned_phrases).get(index, []))
+            if after < before:
+                fixed = trial
+    return fixed
+
+
+def _package_from_beats(
+    analysis: AnalysisResult,
+    *,
+    language: str,
+    style: str,
+    outline: dict[str, Any],
+    hook: str,
+    hooks: list[str],
+    beats: list[dict[str, Any]],
+) -> ScriptPackage:
+    duration = max(analysis.duration, 1.0)
+    # The hook plays over the ending, so the first thing on screen is the result.
+    tail = min(max(duration * 0.12, 2.0), 5.0)
+    cues = [
+        EditCue(
+            role="hook",
+            start=0.0,
+            end=0.0,
+            source_start=max(duration - tail, 0.0),
+            source_end=duration,
+            narration=hook,
+            punch_in=True,
+            pan="center",
+        )
+    ]
+    pans = ["right", "center", "left", "up", "center", "down"]
+    for index, beat in enumerate(beats):
+        cues.append(
+            EditCue(
+                role="payoff" if index == len(beats) - 1 else "beat",
+                start=0.0,
+                end=0.0,
+                source_start=beat["source_start"],
+                source_end=beat["source_end"],
+                narration=beat["text"],
+                emphasis=beat["emphasis"],
+                chapter=beat["chapter"],
+                pan=pans[index % len(pans)],
+                punch_in=index % 4 == 3 or index == len(beats) - 1,
+            )
+        )
+    package = ScriptPackage(
         language=language,
         style=style,
-        hook=str(data.get("hook") or script.split(".")[0]),
-        script=script,
-        beats=[str(b) for b in (data.get("beats") or [])],
-        title=str(data.get("title") or "Untitled commentary")[:95],
-        description=str(data.get("description") or script),
-        tags=[str(t) for t in (data.get("tags") or [])][:15],
+        hook=hook,
+        script="",
+        beats=[b["text"] for b in beats],
+        title=str(outline.get("title") or "Untitled commentary")[:95],
+        description=str(outline.get("description") or hook),
+        tags=list(dict.fromkeys(str(t).lstrip("#").strip() for t in outline.get("tags") or [] if str(t).strip()))[:15],
         cues=cues,
+        hook_options=hooks[:5],
+        thumbnail_texts=[str(t).strip() for t in outline.get("thumbnail_texts") or [] if str(t).strip()][:3],
     )
+    return retime_package(package)
 
 
-def _extract_json(raw: str) -> dict[str, Any] | None:
-    raw = raw.strip()
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, dict) else None
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", raw, re.S)
-        if not match:
-            return None
-        try:
-            data = json.loads(match.group(0))
-            return data if isinstance(data, dict) else None
-        except json.JSONDecodeError:
-            return None
+def retime_package(package: ScriptPackage) -> ScriptPackage:
+    """Make the cues the single source of truth: script, beats, hook and planned times follow them."""
+    package.cues = [cue for cue in package.cues if cue.narration.strip()]
+    cursor = 0.0
+    rate = max(words_per_second(package.language), 0.1)
+    for cue in package.cues:
+        cue.start = cursor
+        cursor += max(spoken_units(cue.narration, package.language) / rate, 0.6)
+        cue.end = cursor
+    package.script = " ".join(cue.narration.strip() for cue in package.cues)
+    if package.cues and package.cues[0].role == "hook":
+        package.hook = package.cues[0].narration
+        package.beats = [cue.narration for cue in package.cues[1:]]
+    return package
 
 
 def _topic_from_analysis(analysis: AnalysisResult) -> str:

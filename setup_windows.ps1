@@ -43,11 +43,10 @@ if (-not $ollama) {
 } else {
     Write-Ok "Ollama found"
     try {
-        ollama pull qwen2.5vl:3b
-        ollama pull qwen2.5:7b
-        Write-Ok "Pulled qwen2.5vl:3b and qwen2.5:7b"
+        ollama pull qwen3.5:4b
+        Write-Ok "Pulled qwen3.5:4b"
     } catch {
-        Write-Warn "Could not pull Ollama models yet. Start Ollama and run: ollama pull qwen2.5vl:3b && ollama pull qwen2.5:7b"
+        Write-Warn "Could not pull Ollama models yet. Start Ollama and run: ollama pull qwen3.5:4b"
     }
 }
 

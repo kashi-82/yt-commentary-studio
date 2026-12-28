@@ -19,6 +19,15 @@ def _test_render_profile() -> None:
     settings.x264_preset = "ultrafast"
 
 
+@pytest.fixture(autouse=True)
+def _own_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never read or fill the user's cache and presets."""
+    root = tmp_path_factory.mktemp("studio")
+    for name in ("cache_dir", "presets_dir"):
+        (root / name).mkdir()
+        monkeypatch.setattr(settings, name, root / name)
+
+
 @pytest.fixture()
 def tmp_media(tmp_path: Path) -> Path:
     return tmp_path

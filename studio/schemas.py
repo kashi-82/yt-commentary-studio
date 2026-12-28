@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 OutputFormat = Literal["long", "shorts", "both"]
@@ -48,6 +48,7 @@ class AnalysisResult(BaseModel):
 
 
 class EditCue(BaseModel):
+    role: Literal["hook", "beat", "payoff"] = "beat"
     start: float
     end: float
     source_start: float
@@ -59,6 +60,7 @@ class EditCue(BaseModel):
     emphasis: list[str] = Field(default_factory=list)
     chapter: str | None = None
     lower_third: str | None = None
+    word_count: int = 0
 
 
 class ScriptPackage(BaseModel):
@@ -71,6 +73,25 @@ class ScriptPackage(BaseModel):
     description: str
     tags: list[str] = Field(default_factory=list)
     cues: list[EditCue] = Field(default_factory=list)
+    hook_options: list[str] = Field(default_factory=list)
+    thumbnail_texts: list[str] = Field(default_factory=list)
+
+
+class ScriptBrief(BaseModel):
+    """Channel-level guidance for the script writer."""
+
+    channel_notes: str = ""
+    banned_phrases: list[str] = Field(default_factory=list)
+    example_scripts: list[str] = Field(default_factory=list)
+
+
+class ScriptEdit(BaseModel):
+    """What the review screen may change before the voice is recorded."""
+
+    title: str | None = None
+    description: str | None = None
+    tags: list[str] | None = None
+    lines: list[str]
 
 
 class PreviewRequest(BaseModel):
@@ -92,6 +113,22 @@ class JobOptions(BaseModel):
     allow_fallback_tts: bool = True
     cinematic_color: bool = True
     transition_sfx: bool = True
+    review_script: bool = False
+    reframe: Literal["smart", "center", "blur"] = "smart"
+    fps: Literal[30, 60] = 60
+    draft: bool = False
+    make_thumbnails: bool = True
+    caption_color: str = Field(default="#FFD700", pattern=r"^#[0-9A-Fa-f]{6}$")
+    source_rights: str = ""
+    brief: ScriptBrief = Field(default_factory=ScriptBrief)
+
+    @field_validator("languages")
+    @classmethod
+    def _safe_languages(cls, value: list[str]) -> list[str]:
+        # Language codes become folder names.
+        if any(not code.replace("-", "").isalnum() for code in value):
+            raise ValueError("Unknown language code")
+        return list(dict.fromkeys(value))
 
 
 class JobRecord(BaseModel):
@@ -108,3 +145,11 @@ class JobRecord(BaseModel):
     error: str | None = None
     created_at: float = 0.0
     updated_at: float = 0.0
+    timings: dict[str, float] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
+    approved: bool = False
+
+
+class ChannelPreset(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    options: JobOptions

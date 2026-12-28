@@ -1,123 +1,348 @@
-"""End-to-end job pipeline with sequential GPU occupancy."""
+"""End-to-end job pipeline with sequential GPU occupancy.
+
+Finished steps are kept on disk, so a retried job continues where it stopped.
+"""
 
 from __future__ import annotations
 
 import json
 import shutil
+import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Callable
 
+from studio import cache
+from studio.align import align_words
 from studio.analysis import analyze_source
-from studio.commentary import build_commentary
+from studio.commentary import (
+    build_commentary,
+    build_fallback_cues,
+    fallback_script,
+    has_material,
+    localize_story,
+    summarize_scenes,
+)
 from studio.config import settings
 from studio.editor import render_language_outputs
+from studio.ffmpeg_tools import JobCancelled, raise_if_cancelled
 from studio.mastering import master_voice
-from studio.schemas import JobOptions, JobRecord
+from studio.schemas import AnalysisResult, JobOptions, JobRecord, ScriptPackage
+from studio.thumbnails import make_thumbnails
 from studio.tts.router import TTSRouter
-from studio.voices import default_voice_id
+from studio.voiceover import record_lines
+from studio.voices import default_voice_id, iso_of
 from studio.vram import vram_manager
 
 ProgressFn = Callable[[str, float, str], None]
+WARNING = "WARNING:"
+# Raise these when the writer or the renderer changes, so old results are not reused.
+SCRIPT_VERSION = 1
+RENDER_VERSION = 1
+
+
+class ReviewNeeded(Exception):
+    """The scripts are ready and the user asked to approve them before recording."""
+
+
+class _Run:
+    """Progress, warnings and stage times for one job."""
+
+    def __init__(self, job: JobRecord, progress: ProgressFn) -> None:
+        self.job = job
+        self._progress = progress
+        self._amount = job.progress
+        job.timings = {}
+        job.warnings = []
+
+    def step(self, stage: str, amount: float, message: str) -> None:
+        raise_if_cancelled()
+        self.job.stage = stage
+        self._amount = amount
+        self._progress(stage, amount, message)
+
+    def log(self, message: str) -> None:
+        if message.startswith(WARNING):
+            text = message[len(WARNING):].strip()
+            if text not in self.job.warnings:
+                self.job.warnings.append(text)
+        self._progress(self.job.stage, self._amount, message)
+
+    @contextmanager
+    def timed(self, name: str):
+        started = time.perf_counter()
+        try:
+            yield
+        finally:
+            spent = time.perf_counter() - started
+            self.job.timings[name] = round(self.job.timings.get(name, 0.0) + spent, 2)
+
+
+def script_path(job_id: str, language: str) -> Path:
+    return settings.jobs_dir / job_id / language / "script.json"
+
+
+def load_script(job_id: str, language: str) -> ScriptPackage | None:
+    try:
+        return ScriptPackage.model_validate_json(script_path(job_id, language).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def save_script(job_id: str, package: ScriptPackage, *, key: str) -> None:
+    path = script_path(job_id, package.language)
+    cache.write_atomic(path, package.model_dump_json(indent=2))
+    cache.write_atomic(path.with_name("script_key.txt"), key)
+
+
+def _script_key(job_id: str, language: str) -> str:
+    try:
+        return script_path(job_id, language).with_name("script_key.txt").read_text(encoding="utf-8")
+    except OSError:
+        return ""
 
 
 def run_job(job: JobRecord, progress: ProgressFn) -> dict:
     options = job.options
+    run = _Run(job, progress)
     work = settings.jobs_dir / job.id
     work.mkdir(parents=True, exist_ok=True)
     source = Path(job.source_path)
     export_root = settings.export_dir / job.id
     export_root.mkdir(parents=True, exist_ok=True)
+    languages = options.languages or ["en"]
 
-    def log(message: str) -> None:
-        progress(job.stage, job.progress, message)
-
-    progress("analysis", 0.06, "Stage 1 — analyzing video and audio")
-    job.stage = "analysis"
-    analysis = analyze_source(
-        source,
-        work / "analysis",
-        remove_vocals=options.remove_vocals,
-        log=log,
-    )
-    (work / "analysis.json").write_text(analysis.model_dump_json(indent=2), encoding="utf-8")
+    folder = cache.analysis_dir(source, remove_vocals=options.remove_vocals)
+    analysis = _analyze(run, source, folder, options)
+    packages: dict[str, ScriptPackage] = {}
+    # One model does both jobs by default, so it stays loaded from the first frame to the last script.
+    name = f"ollama:{settings.ollama_vision_model}"
+    shared = settings.ollama_vision_model == settings.ollama_script_model
+    with vram_manager.occupy(name, lambda: name) if shared else nullcontext():
+        if options.enable_vision:
+            _look(run, folder, analysis)
+        cache.save_analysis(work, analysis)
+        # English first, because the other languages retell it.
+        ordered = sorted(languages, key=lambda code: iso_of(code) != "en")
+        for index, language in enumerate(ordered):
+            run.step("commentary", 0.34 + 0.16 * index / len(ordered), f"Stage 2 — writing {language} commentary")
+            with run.timed("script"):
+                packages[language] = _script(run, analysis, language, options, packages)
     vram_manager.release()
 
+    if options.review_script and not job.approved:
+        raise ReviewNeeded()
+
     outputs: dict = {"export_root": str(export_root), "languages": {}}
-    languages = options.languages or ["en"]
     router = TTSRouter()
-
+    share = 0.48 / len(languages)
     for index, language in enumerate(languages):
-        base = 0.18 + (0.78 * index / max(len(languages), 1))
-        progress("commentary", base, f"Stage 2 — writing {language} commentary")
-        job.stage = "commentary"
-        package = build_commentary(
-            analysis,
-            language=language,
-            style=options.style,
-            enable_vision=options.enable_vision,
-            log=log,
+        outputs["languages"][language] = _produce(
+            run,
+            router=router,
+            source=source,
+            analysis=analysis,
+            package=packages[language],
+            lang_dir=work / language,
+            export_dir=export_root / language,
+            base=0.5 + share * index,
+            share=share,
         )
+
+    outputs["timings"] = dict(job.timings)
+    outputs["warnings"] = list(job.warnings)
+    cache.write_atomic(export_root / "job.json", json.dumps(outputs, indent=2, ensure_ascii=False))
+    run.step("done", 1.0, "Export complete")
+    return outputs
+
+
+def _analyze(run: _Run, source: Path, folder: Path, options: JobOptions) -> AnalysisResult:
+    run.step("analysis", 0.04, "Stage 1 — analyzing video and audio")
+    with run.timed("analysis"):
+        analysis = cache.load_analysis(folder)
+        if analysis:
+            run.log("Reused the saved analysis of this video")
+        else:
+            before = len(run.job.warnings)
+            analysis = analyze_source(source, folder, remove_vocals=options.remove_vocals, log=run.log)
+            # A run that had to fall back is worth trying again next time.
+            if len(run.job.warnings) == before:
+                cache.save_analysis(folder, analysis)
         vram_manager.release()
+    return analysis
 
-        lang_dir = work / language
-        lang_dir.mkdir(parents=True, exist_ok=True)
-        (lang_dir / "script.json").write_text(package.model_dump_json(indent=2), encoding="utf-8")
 
-        progress("voice", base + 0.12, f"Stage 3 — synthesizing {language} voice")
-        job.stage = "voice"
-        voice_id = options.voices.get(language) or default_voice_id(language)
-        raw_wav = lang_dir / "voice_raw.wav"
-        synth = router.synthesize(
-            package.script,
+def _look(run: _Run, folder: Path, analysis: AnalysisResult) -> None:
+    cache.load_summaries(folder, analysis)
+    if all(scene.summary for scene in analysis.scenes):
+        run.log("Reused the saved scene descriptions")
+        return
+    run.step("analysis", 0.16, "Looking at the scenes with the local vision model")
+    with run.timed("vision"):
+        try:
+            analysis.scenes = summarize_scenes(analysis.scenes, log=run.log)
+        finally:
+            # Also runs after a cancel, so the finished scenes are not described again.
+            cache.save_summaries(folder, analysis)
+
+
+def _script(
+    run: _Run, analysis: AnalysisResult, language: str, options: JobOptions, done: dict[str, ScriptPackage]
+) -> ScriptPackage:
+    english = iso_of(language) == "en"
+    key = cache.digest(
+        SCRIPT_VERSION,
+        [scene.summary for scene in analysis.scenes],
+        analysis.full_text,
+        analysis.duration,
+        options.style,
+        options.brief.model_dump(),
+        settings.ollama_script_model,
+    )
+    saved = load_script(run.job.id, language)
+    if saved and _script_key(run.job.id, language) in {key, "edited"}:
+        run.log(f"Reused the {language} script")
+        return saved
+    before = len(run.job.warnings)
+    package = None
+    if not english and has_material(analysis):
+        master = next((item for code, item in done.items() if iso_of(code) == "en"), None)
+        if not master:
+            master = _write(run, analysis, "en-US", options)
+            done["en-US"] = master
+        if len(run.job.warnings) == before:
+            try:
+                package = localize_story(master, language=language, brief=options.brief, log=run.log)
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                run.log(f"{WARNING} the {language} script could not be retold from English ({exc}); used a basic template")
+                package = fallback_script(analysis, language=language, style=options.style)
+                package.cues = package.cues or build_fallback_cues(analysis, package)
+    if package is None:
+        package = _write(run, analysis, language, options)
+    # A script written without the model should be replaced on the next retry.
+    save_script(run.job.id, package, key=key if len(run.job.warnings) == before else "fallback")
+    return package
+
+
+def _write(run: _Run, analysis: AnalysisResult, language: str, options: JobOptions) -> ScriptPackage:
+    return build_commentary(
+        analysis, language=language, style=options.style, enable_vision=False, brief=options.brief, log=run.log
+    )
+
+
+def _produce(
+    run: _Run,
+    *,
+    router: TTSRouter,
+    source: Path,
+    analysis: AnalysisResult,
+    package: ScriptPackage,
+    lang_dir: Path,
+    export_dir: Path,
+    base: float,
+    share: float,
+) -> dict:
+    options = run.job.options
+    language = package.language
+    voice_id = options.voices.get(language) or default_voice_id(language)
+
+    key = cache.digest(RENDER_VERSION, package.model_dump(), voice_id, options.model_dump(exclude={"languages", "voices", "review_script", "brief"}))
+    done_file = lang_dir / "rendered.json"
+    finished = _finished_render(done_file, key)
+    if finished:
+        run.log(f"The {language} video is already rendered")
+        return finished
+
+    if iso_of(language) != "en":
+        run.log(f"{WARNING} read the {language} script before publishing; the local model makes mistakes outside English")
+    run.step("voice", base, f"Stage 3 — recording {language} voice")
+    raw_wav = lang_dir / "voice_raw.wav"
+    with run.timed("voice"):
+        synth = record_lines(
+            router,
+            package.cues,
             raw_wav,
             language=language,
             voice_id=voice_id,
             allow_fallback=options.allow_fallback_tts,
+            log=run.log,
         )
-        log(f"{language} voice engine={synth.engine} voice={synth.voice} duration={synth.duration:.2f}s")
+        run.log(f"{language} voice engine={synth.engine} voice={synth.voice} duration={synth.duration:.2f}s")
         vram_manager.release()
 
-        progress("master", base + 0.18, f"Mastering {language} voice to broadcast loudness")
-        job.stage = "master"
-        mastered = lang_dir / "voice_master.wav"
+    run.step("master", base + share * 0.25, f"Mastering {language} voice to broadcast loudness")
+    mastered = lang_dir / "voice_master.wav"
+    with run.timed("master"):
         _, words, duration = master_voice(raw_wav, mastered, words=synth.words)
-        (lang_dir / "words.json").write_text(
-            json.dumps([w.model_dump() for w in words], indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
+    if synth.engine != "fallback":
+        with run.timed("align"):
+            words = align_words(mastered, words, language=language, duration=duration, log=run.log)
+            vram_manager.release()
+    cache.write_atomic(
+        lang_dir / "words.json", json.dumps([w.model_dump() for w in words], indent=2, ensure_ascii=False)
+    )
 
-        progress("render", base + 0.24, f"Stage 4 — rendering {language} video")
-        job.stage = "render"
-        music = Path(options.background_music) if options.background_music else None
-        lang_export = export_root / language
+    run.step("render", base + share * 0.45, f"Stage 4 — rendering {language} video")
+    music = Path(options.background_music) if options.background_music else None
+    if music and not music.exists():
+        run.log(f"{WARNING} the background music file is missing, so the video has no music")
+        music = None
+    with run.timed("render"):
         rendered = render_language_outputs(
             source=source,
             work_dir=lang_dir / "render",
-            export_dir=lang_export,
+            export_dir=export_dir,
             package=package,
             words=words,
             commentary_wav=mastered,
             ambient_wav=Path(analysis.ambient_wav) if analysis.ambient_wav and options.duck_ambient else None,
-            music_path=music if music and music.exists() else None,
+            music_path=music,
             output_format=options.output_format,
             caption_style=options.caption_style,
             duck_ambient=options.duck_ambient,
             source_duration=analysis.duration,
+            fps=30 if options.draft else options.fps,
             cinematic_color=options.cinematic_color,
             transition_sfx=options.transition_sfx,
-            log=log,
+            reframe=options.reframe,
+            caption_color=options.caption_color,
+            draft=options.draft,
+            source_rights=options.source_rights,
+            log=run.log,
         )
-        rendered["title"] = package.title
-        rendered["description"] = package.description
-        rendered["tags"] = package.tags
-        rendered["engine"] = synth.engine
-        rendered["voice"] = synth.voice
-        rendered["duration"] = duration
-        outputs["languages"][language] = rendered
+    if options.make_thumbnails:
+        with run.timed("thumbnails"):
+            try:
+                rendered["thumbnails"] = make_thumbnails(
+                    source, analysis, package, export_dir, color=options.caption_color
+                )
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                run.log(f"{WARNING} thumbnails were not made: {exc}")
+    rendered.update(
+        title=package.title,
+        description=package.description,
+        tags=package.tags,
+        engine=synth.engine,
+        voice=synth.voice,
+        duration=duration,
+    )
+    cache.write_atomic(done_file, json.dumps({"key": key, "outputs": rendered}, ensure_ascii=False))
+    return rendered
 
-    progress("done", 1.0, "Export complete")
-    job.stage = "done"
-    (export_root / "job.json").write_text(json.dumps(outputs, indent=2, ensure_ascii=False), encoding="utf-8")
+
+def _finished_render(path: Path, key: str) -> dict | None:
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    outputs = saved.get("outputs") or {}
+    files = [outputs[name] for name in ("long", "shorts") if outputs.get(name)]
+    if saved.get("key") != key or not files or not all(Path(item).exists() for item in files):
+        return None
     return outputs
 
 

@@ -31,7 +31,7 @@ Unload always does:
 - `torch.cuda.empty_cache()` when PyTorch CUDA is available
 - Ollama `POST /api/generate` with `keep_alive: 0`
 
-That is the hard rule for 6 GB: Whisper, Demucs, Qwen VL, Qwen 7B, and Kokoro never share the card.
+That is the hard rule for 6 GB: Whisper, Demucs, Qwen, and Kokoro never share the card.
 
 Ollama is asked to drop weights even when the Python process never imported the model, because the Ollama daemon owns that VRAM.
 
@@ -41,12 +41,18 @@ Ollama is asked to drop weights even when the Python process never imported the 
 - `faster-whisper` `large-v3-turbo` + `int8_float16` on CUDA. If CUDA or the turbo weights fail, fall back to CPU `small` / `int8`.
 - Scene cuts: PySceneDetect `AdaptiveDetector`, with an FFmpeg `scene` score fallback.
 - One keyframe JPEG per scene for the vision pass.
-- Optional Demucs `htdemucs` two-stem split. The `no_vocals` stem becomes the ambient bed. If Demucs is missing, the original mix is kept and ducked later.
+- Optional Demucs `htdemucs` two-stem split. The `no_vocals` stem becomes the ambient bed. If Demucs is missing, the original mix is kept and ducked later. Demucs is skipped when the source has no speech.
+- The result is cached in `data/cache/analysis`, keyed by the video's content, so another language or a retry skips this stage.
 
 ## Stage 2 — Commentary
 
-- Vision: Ollama `qwen2.5vl:3b` captions each keyframe, then unloads.
-- Script: Ollama `qwen2.5:7b` returns JSON with hook, culturally adapted narration, YouTube title/description/tags, and timestamped edit cues (zoom, pan, emphasis, chapter, lower-third).
+- One model, `qwen3.5:4b`, does vision and script, so it stays loaded for the whole stage.
+- Vision: up to 6 scenes per minute (at least 12) get a caption. Skipped scenes borrow the nearest one.
+- Script: an outline with five scored hooks, then one call per 45 seconds, then a rewrite of only the lines that fail `script_lint.py`.
+- The chosen hook is the first spoken line and plays over the ending footage.
+- Other languages retell the finished English script line by line (`localize_story`).
+- With no captions and no speech the model is not asked, because it would invent a story.
+- `review_script` stops the job here until the script is approved.
 - If Ollama is offline, a structured fallback writer still produces a hook-first script and EDL so the rest of the pipeline can run.
 
 Prompts forbid flat literal translation. Urdu, Hindi, Arabic, and the other target languages are rewritten for spoken rhythm.
@@ -70,21 +76,21 @@ Mastering chain (`studio/mastering.py`):
 4. `silenceremove` to tighten dead air
 5. Two-pass `loudnorm=I=-14:TP=-1.5:LRA=11`
 
-Word timings from Edge `WordBoundary` events (or duration-weighted estimates for Kokoro) are scaled to the mastered duration so captions stay locked after silence tightening.
+Each line is recorded separately and cached (`voiceover.py`), which gives exact line boundaries. Edge requests are tried three times. If the voice stops partway through, the job fails and can be continued, so a placeholder tone never lands inside a real video.
+
+After mastering, Whisper listens to the voice and its word times are matched back to the script's words (`align.py`). If fewer than half match, the engine's own times are used.
 
 ## Stage 4 — Editor
 
-Each EDL cue becomes a clip:
-
-- Pull the matching source window.
-- Speed the picture between 0.75x and 1.35x so the beat lasts as long as the spoken line.
-- Apply Ken Burns scale+crop motion; punch-in cues use a stronger zoom.
-- Freeze the last frame if the source window is still short.
+- Each spoken line shows its own source window, cut every 2.6 to 3.4 seconds and on emphasised words.
+- Footage plays at its real speed. Clips are converted to the output frame rate before `zoompan`.
+- Clips render in parallel, are measured in whole frames, and are joined without re-encoding. Only chapter crossfades are encoded again.
+- `freezedetect` checks the finished cut and adds a warning for any still stretch over 1.5 seconds.
 
 The concatenated picture is mixed with mastered commentary, sidechain-ducked ambience, and optional looping music. ASS captions are burned in:
 
 - Long-form 16:9: documentary lower-thirds / clean lines, optional karaoke.
-- Shorts 9:16: center crop + scale to 1080x1920 and word-highlight karaoke.
+- Shorts 9:16: one crop position per shot chosen from motion and detail (`reframe.py`), or a center crop, or the full frame on a blurred background. Captions stay in fixed groups while the highlight moves.
 
 Encoder selection probes `h264_nvenc` with a real 0.2 s encode. Success uses `-cq 18 -preset p6`. Failure uses `libx264 -crf 18`. That probe is what lets Linux CI and Kashan's Windows PC share one codebase.
 

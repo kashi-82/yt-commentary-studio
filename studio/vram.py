@@ -30,7 +30,7 @@ def unload_ollama(model: str | None = None) -> None:
     try:
         import httpx
 
-        names = [model] if model else [settings.ollama_vision_model, settings.ollama_script_model]
+        names = {model} if model else {settings.ollama_vision_model, settings.ollama_script_model}
         for name in names:
             if not name:
                 continue
