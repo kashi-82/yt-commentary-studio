@@ -154,7 +154,7 @@ def test_review_edit_resume_and_cache(studio_dirs: Path, synthetic_video: Path) 
     outputs = run_job(job, progress)
     lang = outputs["languages"]["en"]
     assert "This edited line must survive" in Path(lang["script"]).read_text(encoding="utf-8")
-    assert len(lang["thumbnails"]) == 3 and all(Path(p).exists() for p in lang["thumbnails"])
+    assert len(lang["thumbnails"]) == 3 * len([k for k in ("long", "shorts") if lang.get(k)]) and all(Path(p).exists() for p in lang["thumbnails"])
     assert {"analysis", "voice", "render"} <= set(outputs["timings"])
     assert amounts == sorted(amounts[: len(amounts)]) or min(amounts) > 0
     meta = json.loads(Path(lang["metadata"]).read_text(encoding="utf-8"))
@@ -345,3 +345,60 @@ def test_voice_speed_reaches_the_engine_and_the_line_cache(tmp_path: Path, monke
     assert target_word_count(60, "en", 1.25) == pytest.approx(target_word_count(60, "en") * 1.25, abs=1)
     with pytest.raises(ValueError):
         JobOptions(voice_speed=3)
+
+
+def test_link_job_downloads_once_and_continues(studio_dirs: Path, synthetic_video: Path, monkeypatch) -> None:
+    import shutil
+
+    from studio import pipeline
+
+    calls: list[str] = []
+
+    def fake_download(link, folder, log):
+        calls.append(link)
+        if len(calls) == 1:
+            raise RuntimeError("no connection")
+        folder.mkdir(parents=True, exist_ok=True)
+        return Path(shutil.copy(synthetic_video, folder / "source.mp4")), "My clip"
+
+    monkeypatch.setattr(pipeline, "download", fake_download)
+    monkeypatch.setattr("studio.jobs.run_job", lambda job, progress: {"file": str(pipeline._source(pipeline._Run(job, progress)))})
+    store = JobStore()
+    job = store.create(None, "youtu.be", JobOptions(), source_url="https://youtu.be/x")
+    assert "no connection" in wait_for(store, job.id, "failed").error
+    store.retry(job.id)
+    done = wait_for(store, job.id, "completed")
+    assert done.source_name == "My clip" and Path(done.outputs["file"]).exists()
+    store.retry(job.id, new_script=True)
+    wait_for(store, job.id, "completed")
+    assert len(calls) == 2
+
+
+def test_link_errors_are_readable() -> None:
+    from studio.link_import import LinkError, clean_link, explain
+
+    assert clean_link(" www.tiktok.com/@a/video/1 ") == "https://www.tiktok.com/@a/video/1"
+    with pytest.raises(LinkError):
+        clean_link("hello")
+    link = "https://www.youtube.com/watch?v=x"
+    assert "limiting downloads" in explain("ERROR: [youtube] x: Sign in to confirm you\u2019re not a bot. Use --cookies", link)
+    assert "signed-in" in explain("ERROR: This video is private", link)
+
+
+def test_thumbnail_words_are_short_and_true():
+    from studio.commentary import pick_thumbnail_texts
+    from studio.schemas import ScriptPackage
+
+    package = ScriptPackage(language="en-US", style="x", hook="h", script="Two boards and 4 nails.", title="Wall Shelf Build", description="d")
+    picks = pick_thumbnail_texts(
+        ["Wall Shelf Build", "ONLY 4 NAILS", "SAVES 90 DOLLARS", "This one is far too long to read on a phone", "WHY NO SCREWS?"], package
+    )
+    assert picks[0] == "ONLY 4 NAILS" and "WHY NO SCREWS?" in picks
+    assert "SAVES 90 DOLLARS" not in picks and all(len(p) <= 30 for p in picks)
+
+
+def test_blocked_links_get_a_clear_reason():
+    from studio.link_import import explain
+
+    assert "another link" in explain("ERROR: Your IP address is blocked from accessing this post", "https://www.tiktok.com/@a/video/1")
+    assert "Import the file" in explain("The extractor is attempting impersonation", "https://www.dailymotion.com/video/x")

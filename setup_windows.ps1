@@ -87,5 +87,8 @@ Write-Step "Running verification tests"
 & $venvPython -m pytest -q
 if ($LASTEXITCODE -ne 0) { throw "Tests failed. Fix the errors above before launching." }
 
-Write-Host "`nSetup complete. Launch with run_windows.bat" -ForegroundColor Green
+Write-Step "Adding the app icon"
+& (Join-Path $Root "scripts\create_shortcut.ps1")
+
+Write-Host "`nSetup complete. Double-click YT Commentary Studio on your Desktop." -ForegroundColor Green
 Write-Host "Studio URL: http://localhost:8000"

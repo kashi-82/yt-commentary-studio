@@ -33,6 +33,7 @@
         <div class="hw" id="hwCard">Checking hardware…</div>
         <div class="update-card" id="updateCard">
           <p id="revisionLabel">Checking version…</p>
+          <details id="updateChanges" hidden><summary>A new version is ready</summary><ul></ul></details>
           <button type="button" class="ghost" id="updateBtn">Check for updates</button>
         </div>
       </div>
@@ -53,7 +54,20 @@
 
       <form id="jobForm">
         <section class="block" id="s-source">
-          <h2>Source</h2>
+          <div class="block-head">
+            <h2>Source</h2>
+            <div class="segment" id="sourceMode" role="group" aria-label="Video source">
+              <button type="button" data-mode="file" class="active" aria-pressed="true">Import files</button>
+              <button type="button" data-mode="link" aria-pressed="false">Paste links</button>
+            </div>
+          </div>
+          <div id="linkSource" hidden>
+            <label>Video links, one per line
+              <textarea id="links" rows="3" spellcheck="false" placeholder="https://www.youtube.com/shorts/…"></textarea>
+            </label>
+            <p class="hint">YouTube, Shorts, TikTok, Facebook, Instagram, X and most other sites. The studio downloads each video, then renders it. Use videos you own or have permission to use.</p>
+            <button type="button" class="ghost" id="updateDownloader">Update link downloader</button>
+          </div>
           <label class="drop" id="dropZone">
             <input type="file" id="video" accept="video/*" multiple />
             <svg><use href="#i-upload" /></svg>
@@ -90,7 +104,7 @@
           </div>
           <div class="switches">
             <label class="switch"><input type="checkbox" id="draft" /><span>Fast draft<small>30 fps and lower quality, for a quick check</small></span></label>
-            <label class="switch"><input type="checkbox" id="thumbnails" checked /><span>Thumbnails<small>Three concepts for each language</small></span></label>
+            <label class="switch"><input type="checkbox" id="thumbnails" checked /><span>Thumbnails<small>Three designs for each format and language</small></span></label>
           </div>
         </section>
 
@@ -207,6 +221,7 @@
           </div>
           <div class="meter" id="meter" role="progressbar" aria-label="Job progress" aria-valuemin="0" aria-valuemax="100"><span id="meterFill"></span></div>
           <ol class="stepper" id="stageList">
+            <li data-stage="download" hidden><span>1</span>Download</li>
             <li data-stage="analysis"><span>1</span>Analyze</li>
             <li data-stage="commentary"><span>2</span>Script</li>
             <li data-stage="voice"><span>3</span>Voice</li>

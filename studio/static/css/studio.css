@@ -47,6 +47,9 @@ nav a.active svg { color: var(--accent); }
 .hw span.off::before { background: var(--bad); }
 .update-card { display: grid; gap: 8px; }
 .update-card p { overflow-wrap: anywhere; }
+.update-card.ready { margin: 0 -8px; padding: 12px; border: 1px solid var(--accent); border-radius: var(--r); background: var(--accent-soft); color: var(--ink); }
+.update-card summary { min-height: 32px; }
+.update-card ul { margin: 4px 0 0; padding-left: 18px; max-height: 160px; overflow-y: auto; }
 .top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 16px; margin-bottom: 20px; }
 .lede, .hint { color: var(--muted); }
 .block { padding: 24px 0; border-top: 1px solid var(--line); display: grid; gap: 16px; }
@@ -97,6 +100,8 @@ details label { margin-top: 12px; }
 .preset-row select { width: 180px; }
 
 /* Source */
+#linkSource { display: grid; gap: 10px; justify-items: start; }
+#linkSource label { width: 100%; }
 .drop {
   position: relative; place-items: center; text-align: center; gap: 4px; padding: 32px 16px; border: 1.5px dashed var(--line-strong);
   border-radius: 16px; background: var(--surface); cursor: pointer; transition: border-color 0.15s, background-color 0.15s;
@@ -199,7 +204,7 @@ label:has(:checked) .shape { border-color: var(--accent); }
 #elapsedTimer { margin-left: auto; color: var(--muted); }
 .meter { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
 .meter span { display: block; height: 100%; background: var(--accent); border-radius: 4px; transform-origin: left; transform: scaleX(0); transition: transform 0.35s ease; }
-.stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 0; padding: 0; list-style: none; }
+.stepper { display: grid; grid-auto-flow: column; justify-content: space-between; gap: 4px; margin: 0; padding: 0; list-style: none; }
 .stepper li { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .stepper li span { width: 20px; height: 20px; flex: none; border-radius: 50%; display: grid; place-items: center; font-size: 12px; background: var(--raised); }
 .stepper li.active { color: var(--ink); font-weight: 600; }
@@ -241,6 +246,8 @@ dialog::backdrop { background: rgb(0 0 0 / 0.65); }
 .script-editor textarea, .script-editor input[type="text"] { background: var(--bg); }
 .editor-actions { position: sticky; bottom: 0; padding: 12px 24px; background: var(--surface); border-top: 1px solid var(--line-strong); }
 .problem { color: var(--bad); }
+.thumb-texts { border: 0; margin: 0; padding: 0; display: grid; gap: 6px; }
+.thumb-texts legend { padding: 0 0 6px; color: var(--muted); font-size: 13px; }
 .hooks { display: grid; gap: 6px; }
 .hook-option { text-align: start; background: transparent; color: var(--ink); border-color: var(--line-strong); font-weight: 500; line-height: 1.6; padding: 8px 12px; }
 .hook-option:hover { background: var(--raised); }

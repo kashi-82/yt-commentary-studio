@@ -402,9 +402,14 @@ OUTLINE_SCHEMA = {
         "title": {"type": "string"},
         "description": {"type": "string"},
         "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
-        "thumbnail_texts": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3},
     },
-    "required": ["angle", "payoff", "facts", "hooks", "title", "description", "tags", "thumbnail_texts"],
+    "required": ["angle", "payoff", "facts", "hooks", "title", "description", "tags"],
+}
+
+THUMBNAIL_SCHEMA = {
+    "type": "object",
+    "properties": {"texts": {"type": "array", "items": {"type": "string"}, "minItems": 8, "maxItems": 8}},
+    "required": ["texts"],
 }
 
 BEATS_SCHEMA = {
@@ -497,6 +502,7 @@ def localize_story(
             "Keep every fact and the order. Do not add claims. Say it the way a local would, not word for word.",
             f"Write everything in the normal {label} script. Keep a common English tool name only if locals use it, "
             "spelled in that script.",
+            "Keep every number in digits, exactly as it is.",
             f"Channel voice: {brief.channel_notes[:600]}" if brief.channel_notes else "",
         )
         if line
@@ -539,7 +545,11 @@ TAGS: {", ".join(master.tags)}"""
                 package.description = _native_only(str(data.get("description") or ""), language) or master.description
                 package.hook_options = clean("hooks")
                 package.tags = list(dict.fromkeys(tag.lstrip("#").strip() for tag in clean("tags")))
-                package.thumbnail_texts = clean("thumbnail_texts")
+                # A wrong number on the thumbnail is worse than one design fewer.
+                package.thumbnail_texts = [
+                    text for text, original in zip(clean("thumbnail_texts"), master.thumbnail_texts)
+                    if re.findall(r"\d+", text) == re.findall(r"\d+", original)
+                ]
         texts = _repair_lines(texts, rules=rules, language=language, brief=brief, log=log)
     for cue, text in zip(package.cues, texts):
         cue.narration = text
@@ -602,7 +612,7 @@ First work out what is being done from start to finish and what the result is.
 angle: one sentence on what makes this result worth watching. It must be true of the moments listed below.
 payoff: the finished result shown at the end. facts: what is done, in order, each with its practical reason.
 hooks: 5 different spoken hooks of 8-18 words. Each names the real object or action and makes the viewer want the result.
-title: under 70 characters, names the subject. thumbnail_texts: three options of 2-4 words. tags: search terms.
+title: under 70 characters, names the subject. tags: search terms.
 
 LENGTH: {duration:.0f} seconds
 WHAT HAPPENS:
@@ -643,9 +653,61 @@ ORIGINAL SPEECH:
     hook = lines[0]
     for beat, text in zip(beats, lines[1:]):
         beat["text"] = text
-    return _package_from_beats(
+    package = _package_from_beats(
         analysis, language=language, style=style, outline=outline, hook=hook, hooks=ranked, beats=beats
     )
+    package.thumbnail_texts = write_thumbnail_texts(package)
+    return package
+
+
+def write_thumbnail_texts(package: ScriptPackage) -> list[str]:
+    """Three short thumbnail lines that make people curious without lying about the video."""
+    label = language_info(package.language).get("label", package.language)
+    data = llm.generate_json(
+        settings.ollama_script_model,
+        f"""You write the big words on YouTube thumbnails. Write 8 different ones in {label} for this video.
+Each has 2 to 4 short words, at most 22 characters, and must be true for this video.
+Make the viewer need to know more. Use a different idea each time:
+a surprising result, a mistake to avoid, a bold claim the video proves, a number from the script, a question, what nobody tells you.
+Good for a cooking video: "ONLY 3 INGREDIENTS", "STOP FRYING IT", "WAIT FOR IT", "WHY SO CRISPY?"
+Bad: the title again, a plain label such as "Bread Recipe", "Amazing", "Must watch".
+
+TITLE: {package.title}
+SCRIPT: {package.script[:2500]}""",
+        THUMBNAIL_SCHEMA,
+        temperature=0.5,
+        num_predict=300,
+    )
+    options = [" ".join(str(t).split()) for t in data.get("texts") or []]
+    # The same small model is a better judge than writer, so it checks its own claims.
+    checked = llm.generate_json(
+        settings.ollama_script_model,
+        f"""Check these thumbnail texts against the video script.
+keep: the numbers of the texts that are correct {label}, make sense alone, and claim nothing the script does not say.
+
+SCRIPT: {package.script[:2500]}
+TEXTS:
+""" + "\n".join(f"[{i}] {text}" for i, text in enumerate(options)),
+        {"type": "object", "properties": {"keep": {"type": "array", "items": {"type": "integer"}, "maxItems": 8}}, "required": ["keep"]},
+        temperature=0.0,
+        num_predict=80,
+    )
+    kept = [options[i] for i in dict.fromkeys(checked.get("keep") or []) if 0 <= i < len(options)]
+    return pick_thumbnail_texts(kept, package)
+
+
+def pick_thumbnail_texts(options: list[str], package: ScriptPackage) -> list[str]:
+    title = {word.lower().strip(".,:!?") for word in package.title.split()}
+    digits = set(re.findall(r"\d+", package.script + " " + package.title))
+    ranked: dict[str, float] = {}
+    for text in options:
+        text = " ".join(text.strip(" \"'.").split())
+        words = text.split()
+        if not 1 < len(words) <= 5 or len(text) > 30 or set(re.findall(r"\d+", text)) - digits:
+            continue  # Too long to read small, or a number that the video never mentions.
+        fresh = sum(word.lower().strip(".,:!?") not in title for word in words) / len(words)
+        ranked[text] = fresh + 0.4 * any(c.isdigit() for c in text) + 0.2 * text.endswith("?") - 0.03 * max(len(text) - 14, 0)
+    return sorted(ranked, key=ranked.get, reverse=True)[:3]
 
 
 def _write_window(
@@ -846,7 +908,6 @@ def _package_from_beats(
         tags=list(dict.fromkeys(str(t).lstrip("#").strip() for t in outline.get("tags") or [] if str(t).strip()))[:15],
         cues=cues,
         hook_options=hooks[:5],
-        thumbnail_texts=[str(t).strip() for t in outline.get("thumbnail_texts") or [] if str(t).strip()][:3],
     )
     return retime_package(package)
 

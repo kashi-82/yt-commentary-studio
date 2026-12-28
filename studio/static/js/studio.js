@@ -12,6 +12,7 @@ const state = {
   looks: [],
   captions: { shorts: "Bold Word-Highlight Karaoke", long: "Documentary Clean" },
   captionTarget: "shorts",
+  sourceMode: "file",
 };
 
 const SWATCHES = [["#ffd700", "Yellow"], ["#c8f04b", "Lime"], ["#4be0ff", "Cyan"], ["#ff6a45", "Orange"], ["#ff5fa2", "Pink"], ["#ffffff", "White"]];
@@ -145,53 +146,74 @@ function renderHealth(health) {
 }
 
 function renderRevision(revision) {
-  const label = document.getElementById("revisionLabel");
-  if (!revision) {
-    label.textContent = "Branch unknown";
-    return;
-  }
-  label.textContent = `${revision.branch || "unknown"} · ${revision.commit || "unknown"}`;
+  document.getElementById("revisionLabel").textContent = revision ? `Version ${revision.running_commit || revision.commit}` : "Version unknown";
 }
 
+function renderUpdate(status) {
+  state.update = status;
+  renderRevision(status);
+  const ready = Boolean(status.update_available);
+  document.getElementById("updateCard").classList.toggle("ready", ready);
+  const button = document.getElementById("updateBtn");
+  button.classList.toggle("ghost", !ready);
+  button.textContent = ready ? "Update now" : "Check for updates";
+  const changes = document.getElementById("updateChanges");
+  changes.hidden = !ready;
+  changes.querySelector("ul").innerHTML = (status.changes || []).map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+}
+
+/** The button lights up by itself. Asking the remote is slower, so that happens less often. */
 function bindUpdateButton() {
-  document.getElementById("updateBtn").addEventListener("click", checkOrUpdate);
+  document.getElementById("updateBtn").addEventListener("click", () => act(checkOrUpdate));
+  const look = async (fetchRemote) => {
+    if (document.getElementById("updateBtn").disabled) return;
+    try {
+      renderUpdate(await api(`/api/system/update-status?fetch=${fetchRemote}`));
+    } catch { /* The next look tries again. */ }
+  };
+  look(true);
+  setInterval(() => look(false), 60_000);
+  setInterval(() => look(true), 30 * 60_000);
+  addEventListener("focus", () => look(false));
 }
 
 async function checkOrUpdate() {
   const button = document.getElementById("updateBtn");
   button.disabled = true;
-  button.textContent = "Checking…";
   try {
-    const status = await fetch("/api/system/update-status").then((r) => r.json());
-    renderRevision(status);
-    if (!status.update_available) {
-      button.textContent = "Up to date";
-      setTimeout(() => {
-        button.textContent = "Check for updates";
-        button.disabled = false;
-      }, 1600);
+    if (!state.update?.update_available) {
+      button.textContent = "Checking…";
+      const status = await api("/api/system/update-status");
+      renderUpdate(status);
+      if (!status.update_available) button.textContent = "Up to date";
       return;
     }
     button.textContent = "Updating…";
-    const result = await fetch("/api/system/update", { method: "POST" }).then(async (r) => {
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.detail || "Update failed");
-      return data;
-    });
-    renderRevision(result.after || status);
-    if (result.restart_required) {
-      button.textContent = "Restarting…";
-      await fetch("/api/system/restart", { method: "POST" });
-      setTimeout(() => window.location.reload(), 1800);
-      return;
-    }
-    button.textContent = "Updated";
+    const result = await api("/api/system/update", { method: "POST" });
+    if (result.pip && !result.pip.ok) notify("Some components could not be updated. Check the internet connection and try again later.");
+    const before = (await api("/api/ping")).run;
+    await api("/api/system/restart", { method: "POST" });
+    button.textContent = "Restarting…";
+    await waitForRestart(before);
   } catch (err) {
-    notify(err.message);
-    button.textContent = "Check for updates";
+    renderUpdate(state.update || {});
+    throw err;
   } finally {
-    if (button.textContent !== "Restarting…") button.disabled = false;
+    button.disabled = false;
   }
+}
+
+async function waitForRestart(before) {
+  for (let tries = 0; tries < 120; tries += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      if ((await api("/api/ping")).run !== before) {
+        location.reload();
+        return;
+      }
+    } catch { /* Not up yet. */ }
+  }
+  throw new Error("The studio did not come back. Close it and open it again.");
 }
 
 function bindCatalogTools() {
@@ -416,6 +438,7 @@ function bindForm() {
   form.addEventListener("submit", onSubmit);
   form.addEventListener("input", renderSummary);
   document.getElementById("formatChips").addEventListener("change", syncFormat);
+  bindLinks();
   const editor = document.getElementById("scriptEditor");
   editor.addEventListener("input", () => { state.editorDirty = true; });
   editor.addEventListener("cancel", (event) => {
@@ -446,16 +469,53 @@ function showFiles(files) {
   renderSummary();
 }
 
+function pastedLinks() {
+  return [...new Set(document.getElementById("links").value.split(/\s+/).filter(Boolean))];
+}
+
+function setSourceMode(mode) {
+  state.sourceMode = mode;
+  document.querySelectorAll("#sourceMode button").forEach((tab) => {
+    tab.classList.toggle("active", tab.dataset.mode === mode);
+    tab.setAttribute("aria-pressed", tab.dataset.mode === mode);
+  });
+  const files = document.getElementById("video").files;
+  document.getElementById("linkSource").hidden = mode !== "link";
+  document.getElementById("dropZone").hidden = mode !== "file";
+  document.getElementById("fileList").hidden = mode !== "file" || !files.length;
+  if (mode === "link") document.getElementById("links").focus();
+  renderSummary();
+}
+
+function bindLinks() {
+  document.getElementById("sourceMode").addEventListener("click", (event) => {
+    if (event.target.dataset.mode) setSourceMode(event.target.dataset.mode);
+  });
+  const button = document.getElementById("updateDownloader");
+  button.addEventListener("click", () => act(async () => {
+    button.disabled = true;
+    button.textContent = "Updating…";
+    try {
+      const { changed } = await api("/api/system/update-downloader", { method: "POST" });
+      notify(changed ? "Updated. Close the studio and open it again to use the new version." : "The link downloader is already up to date.");
+    } finally {
+      button.disabled = false;
+      button.textContent = "Update link downloader";
+    }
+  }));
+}
+
 function outputFormat() {
   return document.querySelector("input[name=format]:checked").value;
 }
 
 function renderSummary() {
-  const files = document.getElementById("video").files.length;
+  const byLink = state.sourceMode === "link";
+  const count = byLink ? pastedLinks().length : document.getElementById("video").files.length;
   const languages = Object.keys(state.selected).length;
   const format = { long: "Long-form", shorts: "Shorts", both: "Long-form and Shorts" }[outputFormat()];
   document.getElementById("renderSummary").textContent = [
-    files ? `${files} video${files > 1 ? "s" : ""}` : "No video chosen yet",
+    count ? `${count} ${byLink ? "link" : "video"}${count > 1 ? "s" : ""}` : byLink ? "No link yet" : "No video chosen yet",
     `${languages} language${languages === 1 ? "" : "s"}`,
     format,
     `${speedText(document.getElementById("voiceSpeed").value)} voice`,
@@ -717,9 +777,10 @@ async function act(work) {
 
 async function onSubmit(event) {
   event.preventDefault();
-  const videos = [...document.getElementById("video").files];
+  const byLink = state.sourceMode === "link";
+  const videos = byLink ? pastedLinks() : [...document.getElementById("video").files];
   if (!videos.length) {
-    notify("Choose at least one source video.");
+    notify(byLink ? "Paste at least one video link." : "Choose at least one source video.");
     return;
   }
   const options = readOptions();
@@ -731,9 +792,9 @@ async function onSubmit(event) {
   let first = null;
   const failed = [];
   for (const [index, video] of videos.entries()) {
-    if (videos.length > 1) btn.textContent = `Uploading ${index + 1} of ${videos.length}…`;
+    if (videos.length > 1) btn.textContent = `${byLink ? "Adding" : "Uploading"} ${index + 1} of ${videos.length}…`;
     const body = new FormData();
-    body.append("video", video);
+    body.append(byLink ? "link" : "video", video);
     body.append("options_json", JSON.stringify(options));
     if (music) body.append("music", music);
     try {
@@ -744,11 +805,13 @@ async function onSubmit(event) {
         watchJob(job.id);
       }
     } catch (err) {
-      failed.push(`${video.name}: ${err.message}`);
+      failed.push(byLink ? err.message : `${video.name}: ${err.message}`);
     }
   }
   btn.disabled = false;
   btn.textContent = label;
+  if (byLink && !failed.length) document.getElementById("links").value = "";
+  renderSummary();
   await refreshHistory();
   if (failed.length) notify(failed.join("\n"));
 }
@@ -833,6 +896,8 @@ async function openEditor(jobId) {
         <label>Title <input type="text" dir="auto" data-field="title" value="${escapeHtml(script.title)}" /></label>
         ${hooks ? `<p class="meta">Hook choices. Click one to use it.</p><div class="hooks">${hooks}</div>` : ""}
         ${lines}
+        <fieldset class="thumb-texts"><legend>Thumbnail words, one for each design</legend>${[0, 1, 2].map((slot) =>
+          `<input type="text" dir="auto" maxlength="40" data-thumb aria-label="Thumbnail ${slot + 1}" value="${escapeHtml((script.thumbnail_texts || [])[slot] || "")}" />`).join("")}</fieldset>
         <label>Description <textarea rows="3" dir="auto" data-field="description">${escapeHtml(script.description)}</textarea></label>
         <label>Tags, separated by commas <input type="text" dir="auto" data-field="tags" value="${escapeHtml(script.tags.join(", "))}" /></label>
       </article>`;
@@ -875,6 +940,7 @@ async function saveEditor() {
         title: field("title"),
         description: field("description"),
         tags: splitClean(field("tags"), ","),
+        thumbnail_texts: [...article.querySelectorAll("[data-thumb]")].map((box) => box.value.trim()).filter(Boolean),
         voice_speed: Number(document.querySelector('#scriptEditor [data-field="speed"]').value),
         lines: [...article.querySelectorAll("textarea[data-role]")].map((box) => box.value),
       },
@@ -883,7 +949,7 @@ async function saveEditor() {
 }
 
 const TIMING_LABELS = {
-  analysis: "Analyze", vision: "Vision", script: "Script", voice: "Voice", master: "Master", align: "Caption timing",
+  download: "Download",   analysis: "Analyze", vision: "Vision", script: "Script", voice: "Voice", master: "Master", align: "Caption timing",
   render: "Render", thumbnails: "Thumbnails",
 };
 
@@ -956,10 +1022,11 @@ function paintJob(job) {
   const logBox = document.getElementById("logBox");
   logBox.textContent = (job.logs || []).join("\n");
   logBox.scrollTop = logBox.scrollHeight;
-  const order = ["analysis", "commentary", "voice", "render"];
+  const order = [...(job.source_url ? ["download"] : []), "analysis", "commentary", "voice", "render"];
   const current = order.indexOf(stageGroup(job.stage));
   document.querySelectorAll("#stageList li").forEach((li) => {
     const idx = order.indexOf(li.dataset.stage);
+    li.hidden = idx < 0;
     const done = job.status === "completed" || (current > idx && idx >= 0);
     li.classList.toggle("active", li.dataset.stage === stageGroup(job.stage) && job.status !== "completed");
     li.classList.toggle("done", done);
@@ -986,14 +1053,19 @@ function paintOutputs(job) {
   const html = Object.entries(langs).map(([lang, item]) => {
     const long = item.long ? `<video controls src="/media/${job.id}/${lang}/long_16x9.mp4?v=${Math.round(job.updated_at)}"></video><a class="download" href="/media/${job.id}/${lang}/long_16x9.mp4" download>Download 16:9</a>` : "";
     const shorts = item.shorts ? `<video controls src="/media/${job.id}/${lang}/short_9x16.mp4?v=${Math.round(job.updated_at)}"></video><a class="download" href="/media/${job.id}/${lang}/short_9x16.mp4" download>Download 9:16</a>` : "";
-    const thumbs = (item.thumbnails || []).map((_, index) =>
-      `<a href="/media/${job.id}/${lang}/thumbnail_${index + 1}.jpg" download><img src="/media/${job.id}/${lang}/thumbnail_${index + 1}.jpg?v=${Math.round(job.updated_at)}" alt="Thumbnail concept ${index + 1}" /></a>`).join("");
+    const thumbs = (shape) => {
+      const names = (item.thumbnails || []).map((path) => path.split(/[/\\]/).pop());
+      // Older jobs have one 16:9 set without a format in the name.
+      const own = names.filter((name) => (shape === "shorts" ? name.includes("_shorts_") : !name.includes("_shorts_")));
+      if (!own.length) return "";
+      return `<p class="meta">Thumbnails. Click one to download it.</p><div class="thumbs">${own.map((name, index) =>
+        `<a href="/media/${job.id}/${lang}/${name}" download><img src="/media/${job.id}/${lang}/${name}?v=${Math.round(job.updated_at)}" alt="${shape === "shorts" ? "Shorts" : "Long-form"} thumbnail ${index + 1}" /></a>`).join("")}</div>`;
+    };
     const tags = escapeHtml((item.tags || []).join(", "));
     return `
       <article class="export-card">
         <h3>${escapeHtml(item.title || "Untitled")}</h3>
-        ${long}${shorts}
-        ${thumbs ? `<div class="thumbs">${thumbs}</div>` : ""}
+        ${long}${thumbs("long")}${shorts}${thumbs("shorts")}
         <p class="meta">${escapeHtml(languageName(lang))}</p>
         <p class="meta" dir="auto">${escapeHtml(item.description || "")}</p>
         <p class="meta">Tags: ${tags}</p>

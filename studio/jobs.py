@@ -35,14 +35,21 @@ class JobStore:
         self._worker.start()
 
     def create(
-        self, source_path: Path, source_name: str, options: JobOptions, *, job_id: str | None = None
+        self,
+        source_path: Path | None,
+        source_name: str,
+        options: JobOptions,
+        *,
+        job_id: str | None = None,
+        source_url: str = "",
     ) -> JobRecord:
         job_id = job_id or uuid.uuid4().hex[:12]
         now = time.time()
         job = JobRecord(
             id=job_id,
             source_name=source_name,
-            source_path=str(source_path),
+            source_path=str(source_path or ""),
+            source_url=source_url,
             options=options,
             created_at=now,
             updated_at=now,
@@ -82,7 +89,7 @@ class JobStore:
         """Queue the job again. Finished steps are reused unless a new script is requested."""
         with self._lock:
             job = self._idle(job_id)
-            if not Path(job.source_path).exists():
+            if not job.source_url and not Path(job.source_path).exists():
                 raise JobStateError("The source video of this job is no longer on disk.")
             fields = {}
             if new_script:
@@ -115,7 +122,7 @@ class JobStore:
                 raise JobStateError("The script needs at least one line.")
             for cue, line in zip(package.cues, edit.lines):
                 cue.narration = " ".join(line.split())
-            for field in ("title", "description", "tags"):
+            for field in ("title", "description", "tags", "thumbnail_texts"):
                 value = getattr(edit, field)
                 if value is not None:
                     setattr(package, field, value)
@@ -134,7 +141,7 @@ class JobStore:
             (settings.jobs_dir / f"{job_id}.json").unlink(missing_ok=True)
         shutil.rmtree(settings.jobs_dir / job_id, ignore_errors=True)
         upload = settings.upload_dir / job_id
-        if upload.resolve() == Path(job.source_path).resolve().parent:
+        if job.source_url or upload.resolve() == Path(job.source_path).resolve().parent:
             shutil.rmtree(upload, ignore_errors=True)
 
     def _need(self, job_id: str) -> JobRecord:
@@ -188,6 +195,8 @@ class JobStore:
                 log=message,
                 timings=dict(live.timings),
                 warnings=list(live.warnings),
+                source_name=live.source_name,
+                source_path=live.source_path,
             )
 
         live = self.get(job_id)

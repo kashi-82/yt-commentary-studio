@@ -104,6 +104,7 @@ class ScriptEdit(BaseModel):
     description: str | None = None
     tags: list[str] | None = None
     lines: list[str]
+    thumbnail_texts: list[str] | None = Field(default=None, max_length=3)
     voice_speed: VoiceSpeed | None = None
 
 
@@ -156,6 +157,7 @@ class JobRecord(BaseModel):
     logs: list[str] = Field(default_factory=list)
     source_name: str = ""
     source_path: str = ""
+    source_url: str = ""
     options: JobOptions = Field(default_factory=JobOptions)
     outputs: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None

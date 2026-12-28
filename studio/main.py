@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
+import os
 import shutil
+import subprocess
+import sys
+import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 
 from studio import __version__
 from studio.caption_preview import caption_preview
@@ -21,6 +26,7 @@ from studio.config import settings
 from studio.hardware import system_report
 from studio.cache import cache_size, clear_cache
 from studio.jobs import JobStateError, store
+from studio.link_import import VIDEO_TYPES, LinkError, clean_link, site_name
 from studio.presets import delete_preset, list_presets, save_preset
 from studio.schemas import CaptionStyle, ChannelPreset, JobOptions, PreviewRequest, ScriptEdit
 from studio.script_lint import lint_lines
@@ -32,15 +38,25 @@ from studio.vram import vram_manager
 STATIC = Path(__file__).resolve().parent / "static"
 
 app = FastAPI(title=settings.app_name, version=__version__)
-app.mount("/static", StaticFiles(directory=STATIC), name="static")
+# Read once, so an open studio keeps the page that fits its code until it restarts into an update.
+PAGE_FILES = {path.relative_to(STATIC).as_posix(): path.read_bytes() for path in STATIC.rglob("*") if path.is_file()}
+RUN_ID = uuid.uuid4().hex
+
+
+@app.get("/static/{name:path}")
+def static_file(name: str) -> Response:
+    if name not in PAGE_FILES:
+        raise HTTPException(404, "Not found")
+    kind = {"js": "text/javascript", "svg": "image/svg+xml", "ico": "image/x-icon"}.get(name.rsplit(".", 1)[-1])
+    return Response(PAGE_FILES[name], media_type=kind or mimetypes.guess_type(name)[0])
 
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
-    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    page = PAGE_FILES["index.html"].decode("utf-8")
     for name in ("css/studio.css", "js/studio.js"):
-        # The file time in the address stops the browser from keeping an old version after an update.
-        page = page.replace(f"/static/{name}", f"/static/{name}?v={int((STATIC / name).stat().st_mtime)}")
+        # The new address stops the browser from keeping an old version after an update.
+        page = page.replace(f"/static/{name}", f"/static/{name}?v={RUN_ID[:8]}")
     return HTMLResponse(page)
 
 
@@ -178,8 +194,8 @@ def _preview_line(language: str) -> str:
 
 
 @app.get("/api/system/update-status")
-def system_update_status() -> dict:
-    return update_status(fetch=True)
+def system_update_status(fetch: bool = True) -> dict:
+    return update_status(fetch=fetch)
 
 
 @app.post("/api/system/update")
@@ -200,17 +216,51 @@ def system_restart() -> dict:
         raise HTTPException(409, "A render is running. Wait for it to finish before restarting.")
 
     def _restart() -> None:
-        import os
-        import sys
-        import time
-
         time.sleep(0.4)
-        os.execv(sys.executable, [sys.executable, "-m", "studio"])
-
-    import threading
+        # os.execv does not quote paths on Windows, so it fails in a folder with spaces.
+        # The app window has no terminal, so its messages keep going to the log file.
+        in_app = os.environ.get("YTCS_APP_WINDOW") == "1"
+        log = (settings.data_dir / "studio.log").open("a", encoding="utf-8") if in_app else None
+        subprocess.Popen(
+            [sys.executable, "-m", "studio"],
+            cwd=settings.root,
+            stdin=subprocess.DEVNULL if in_app else None,
+            stdout=log,
+            stderr=subprocess.STDOUT if in_app else None,
+        )
+        os._exit(0)
 
     threading.Thread(target=_restart, name="ytcs-restart", daemon=True).start()
     return {"ok": True, "restarting": True}
+
+
+@app.get("/api/ping")
+def ping() -> dict:
+    return {"app": settings.app_name, "run": RUN_ID}
+
+
+@app.post("/api/system/quit")
+def system_quit() -> dict:
+    """Used by the app window when it closes. A studio started in a terminal keeps running."""
+    if os.environ.get("YTCS_APP_WINDOW") != "1":
+        raise HTTPException(403, "This studio was not started by the app window.")
+    if any(job.status in {"queued", "running"} for job in store.list()):
+        raise HTTPException(409, "A render is running.")
+    threading.Timer(0.4, os._exit, args=(0,)).start()
+    return {"ok": True}
+
+
+@app.post("/api/system/update-downloader")
+def update_downloader() -> dict:
+    if any(job.status in {"queued", "running"} for job in store.list()):
+        raise HTTPException(409, "A render is running. Wait for it to finish first.")
+    done = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp[default]"],
+        capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
+    )
+    if done.returncode:
+        raise HTTPException(503, "The link downloader could not be updated. Check the internet connection.")
+    return {"changed": "Successfully installed" in done.stdout}
 
 
 @app.get("/api/jobs")
@@ -251,13 +301,20 @@ async def job_events(job_id: str) -> StreamingResponse:
 
 @app.post("/api/jobs")
 async def create_job(
-    video: UploadFile = File(...),
+    video: UploadFile | None = File(None),
+    link: str = Form(""),
     options_json: str = Form("{}"),
     music: UploadFile | None = File(None),
 ) -> dict:
-    safe_name = Path(video.filename or "source.mp4").name
-    suffix = Path(safe_name).suffix.lower()
-    if suffix not in {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}:
+    if bool(video and video.filename) == bool(link.strip()):
+        raise HTTPException(400, "Add a video file or a link.")
+    if link.strip():
+        try:
+            link = clean_link(link)
+        except LinkError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    safe_name = site_name(link) if link else Path(video.filename).name
+    if not link and Path(safe_name).suffix.lower() not in VIDEO_TYPES:
         raise HTTPException(400, "Upload a video file (mp4, mov, mkv, webm, avi).")
     try:
         raw = json.loads(options_json or "{}")
@@ -270,9 +327,10 @@ async def create_job(
     job_id = uuid.uuid4().hex[:12]
     folder = settings.upload_dir / job_id
     folder.mkdir(parents=True, exist_ok=True)
-    source = folder / safe_name
+    source = None if link else folder / safe_name
     try:
-        await _receive(video, source)
+        if source:
+            await _receive(video, source)
         options.background_music = None
         if music and music.filename:
             music_dest = folder / f"music_{Path(music.filename).name}"
@@ -281,7 +339,7 @@ async def create_job(
     except BaseException:
         shutil.rmtree(folder, ignore_errors=True)
         raise
-    return store.create(source, safe_name, options, job_id=job_id).model_dump()
+    return store.create(source, safe_name, options, job_id=job_id, source_url=link).model_dump()
 
 
 async def _receive(upload: UploadFile, dest: Path) -> None:

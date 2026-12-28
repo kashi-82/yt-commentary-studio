@@ -132,3 +132,28 @@ def test_caption_preview_is_a_video_for_each_shape() -> None:
         assert response.content[4:8] == b"ftyp"
     assert client.get("/api/caption-preview", params={"style": "Nope"}).status_code == 422
     assert client.get("/api/caption-preview", params={"style": names[0], "color": "red"}).status_code == 422
+
+
+def test_job_needs_a_file_or_a_usable_link() -> None:
+    for link in ("", "not a link", "http://127.0.0.1:8000/x", "http://192.168.1.5/a.mp4", "file:///c:/x.mp4", "http://localhost/x"):
+        assert client.post("/api/jobs", data={"link": link}).status_code == 400
+    both = client.post("/api/jobs", data={"link": "https://youtu.be/x"}, files={"video": ("a.mp4", b"x")})
+    assert both.status_code == 400
+
+
+def test_quit_only_works_for_the_app_window(monkeypatch) -> None:
+    monkeypatch.delenv("YTCS_APP_WINDOW", raising=False)
+    assert client.post("/api/system/quit").status_code == 403
+    assert client.get("/api/ping").json()["app"] == "YT Commentary Studio"
+
+
+def test_new_code_in_the_folder_shows_as_an_update(monkeypatch) -> None:
+    from studio import updater
+
+    assert updater.update_status(fetch=False)["running_commit"] == updater.RUNNING["commit"]
+    parent = updater._run(["git", "rev-parse", "HEAD~1"]).stdout.strip()
+    if not parent:
+        return
+    monkeypatch.setitem(updater.RUNNING, "full_commit", parent)
+    status = client.get("/api/system/update-status", params={"fetch": False}).json()
+    assert status["update_available"] and status["changes"]

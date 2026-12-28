@@ -16,15 +16,16 @@ This Phase 1 MVP is built for:
 
 ## What it does
 
-1. Upload a local source video.
+1. Import a local video, or paste a link and the studio downloads it.
 2. Transcribe speech, detect scene cuts, and optionally strip original narration with Demucs while keeping ambience.
 3. Describe keyframes and write the script with Ollama `qwen3.5:4b` (Apache 2.0). The script is planned in English, then retold in each other language. Read non-English scripts before publishing, because a model this small makes mistakes in them.
 4. Speak the script with **all 54 Kokoro-82M voices** or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown lists the ultra-realistic voices and top picks first, and **Preview** auditions the selected voice.
 5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, per-shot 9:16 framing, ducked ambience, and ASS captions timed to the recorded voice.
-6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, `script.txt`, and three `thumbnail_*.jpg` concepts.
+6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, `script.txt`, and three designed thumbnails for each format: `thumbnail_long_*.jpg` (1280x720) and `thumbnail_shorts_*.jpg` (1080x1920). Change their words under *Edit script*; that does not render the video again.
 
 ## Working with jobs
 
+- **Links:** choose *Paste links* and add one link per line. YouTube, Shorts, TikTok, Facebook, Instagram, X and [many other sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md) work through yt-dlp, up to 1080p. Private videos and videos that need a login do not. If a site stops working, press *Update link downloader*. YouTube also needs [Node.js](https://nodejs.org) or Deno installed. Use only videos you own or have permission to use.
 - **Batch:** drop several videos at once. They render one after another.
 - **Review:** tick *Let me review the script* to stop before recording. Edit any line, pick a hook, then approve.
 - **Edit later:** change a line in a finished job and render again. Only the changed line is recorded.
@@ -42,19 +43,12 @@ Analysis, scene descriptions, and recorded lines are kept in `data/cache`. `DELE
 ## Windows quickstart
 
 1. Install [Python 3.11 or 3.12](https://www.python.org/downloads/), [FFmpeg](https://www.gyan.dev/ffmpeg/builds/) (full build on PATH), the NVIDIA driver, and [Ollama](https://ollama.com).
-2. Open PowerShell in this folder:
+2. Double-click `install_app.bat`. It runs the setup when needed and adds **YT Commentary Studio** to the Desktop and the Start menu.
+3. Double-click that icon. The studio opens in its own window, without a terminal. Closing the window stops the studio after any running render has finished. Messages go to `data/studio.log`.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
-```
+**Updates:** the update button lights up by itself when this folder or its git remote has a newer version, and lists what changed. *Update now* installs new components, restarts the studio, and reloads the page. It waits for running renders.
 
-3. Launch:
-
-```bat
-run_windows.bat
-```
-
-4. Open [http://localhost:8000](http://localhost:8000).
+`run_windows.bat` still starts it in a terminal at [http://localhost:8000](http://localhost:8000).
 
 The setup script creates `.venv`, installs dependencies, pulls `qwen3.5:4b`, downloads Kokoro weights, and runs the test suite.
 

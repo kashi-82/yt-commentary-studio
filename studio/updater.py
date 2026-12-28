@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -18,8 +19,13 @@ def _run(args: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess[s
         cwd=str(ROOT),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
+        stdin=subprocess.DEVNULL,
+        # A check in the background must never open a sign-in window.
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
     )
 
 
@@ -30,32 +36,42 @@ def current_revision() -> dict[str, str]:
     return {"branch": branch, "commit": commit, "full_commit": full}
 
 
+# The version this process runs. The folder can move ahead of it while the studio is open.
+RUNNING = current_revision()
+
+
+def changes_since(commit: str, until: str = "HEAD") -> list[str]:
+    if not commit:
+        return []
+    log = _run(["git", "log", "--no-merges", "--format=%s", "-n", "20", f"{commit}..{until}"])
+    return [line for line in log.stdout.splitlines() if line] if log.returncode == 0 else []
+
+
 def update_status(*, fetch: bool = True) -> dict[str, Any]:
+    """An update is either newer code already in this folder or commits waiting at the remote."""
     info = current_revision()
     fetched = False
     behind = 0
     remote_commit = info["commit"]
     error = None
-    if fetch:
+    has_upstream = _run(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).returncode == 0
+    if fetch and has_upstream:
         fetch_result = _run(["git", "fetch", "--quiet"], timeout=90)
         fetched = fetch_result.returncode == 0
         if not fetched:
             error = (fetch_result.stderr or fetch_result.stdout or "git fetch failed").strip()[-400:]
-    upstream = _run(["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
-    if upstream.returncode == 0:
+    if has_upstream:
         count = _run(["git", "rev-list", "--count", "HEAD..@{u}"])
-        if count.returncode == 0:
-            try:
-                behind = int((count.stdout or "0").strip() or 0)
-            except ValueError:
-                behind = 0
+        behind = int(count.stdout.strip() or 0) if count.returncode == 0 else 0
         remote = _run(["git", "rev-parse", "--short", "@{u}"])
-        if remote.returncode == 0:
-            remote_commit = remote.stdout.strip() or remote_commit
+        remote_commit = remote.stdout.strip() or remote_commit
+    on_disk = bool(info["full_commit"]) and info["full_commit"] != RUNNING["full_commit"]
     return {
         **info,
+        "running_commit": RUNNING["commit"],
         "behind": behind,
-        "update_available": behind > 0,
+        "update_available": behind > 0 or on_disk,
+        "changes": changes_since(RUNNING["full_commit"], "@{u}" if behind else "HEAD"),
         "remote_commit": remote_commit,
         "fetched": fetched,
         "error": error,
@@ -90,19 +106,22 @@ def install_requirements() -> dict[str, Any]:
 
 
 def apply_update() -> dict[str, Any]:
-    before = current_revision()
-    pull = _run(["git", "pull", "--ff-only"], timeout=120)
+    pull = None
+    if update_status(fetch=True)["behind"]:
+        pull = _run(["git", "pull", "--ff-only"], timeout=120)
+        if pull.returncode:
+            return {"ok": False, "restart_required": False, "detail": (pull.stderr or pull.stdout).strip()[-800:]}
     after = current_revision()
-    changed = before["full_commit"] != after["full_commit"]
+    changed = after["full_commit"] != RUNNING["full_commit"]
     pip_result = None
-    if pull.returncode == 0 and changed and requirements_changed(before["full_commit"]):
+    if changed and requirements_changed(RUNNING["full_commit"]):
         pip_result = install_requirements()
     return {
-        "ok": pull.returncode == 0,
-        "updated": changed and pull.returncode == 0,
-        "before": before,
+        "ok": True,
+        "updated": changed,
+        "before": RUNNING,
         "after": after,
         "pip": pip_result,
-        "restart_required": changed and pull.returncode == 0,
-        "detail": (pull.stderr or pull.stdout or "").strip()[-800:],
+        "restart_required": changed,
+        "detail": pull.stdout.strip()[-800:] if pull else "",
     }

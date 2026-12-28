@@ -26,6 +26,7 @@ from studio.commentary import (
 from studio.config import settings
 from studio.editor import render_language_outputs
 from studio.ffmpeg_tools import JobCancelled, raise_if_cancelled
+from studio.link_import import download, site_name
 from studio.mastering import master_voice
 from studio.schemas import AnalysisResult, JobOptions, JobRecord, ScriptPackage
 from studio.thumbnails import make_thumbnails
@@ -37,8 +38,9 @@ from studio.vram import vram_manager
 ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
-SCRIPT_VERSION = 1
+SCRIPT_VERSION = 2
 RENDER_VERSION = 2
+THUMBNAIL_VERSION = 1
 
 
 class ReviewNeeded(Exception):
@@ -107,7 +109,7 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
     run = _Run(job, progress)
     work = settings.jobs_dir / job.id
     work.mkdir(parents=True, exist_ok=True)
-    source = Path(job.source_path)
+    source = _source(run)
     export_root = settings.export_dir / job.id
     export_root.mkdir(parents=True, exist_ok=True)
     languages = options.languages or ["en"]
@@ -154,6 +156,18 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
     cache.write_atomic(export_root / "job.json", json.dumps(outputs, indent=2, ensure_ascii=False))
     run.step("done", 1.0, "Export complete")
     return outputs
+
+
+def _source(run: _Run) -> Path:
+    """The uploaded file, or the video behind the job's link."""
+    job = run.job
+    if job.source_url and not (job.source_path and Path(job.source_path).exists()):
+        run.step("download", 0.02, f"Downloading the video from {site_name(job.source_url)}")
+        with run.timed("download"):
+            path, title = download(job.source_url, settings.upload_dir / job.id, run.log)
+        job.source_path, job.source_name = str(path), title
+        run.log(f"Downloaded {title}")
+    return Path(job.source_path)
 
 
 def _analyze(run: _Run, source: Path, folder: Path, options: JobOptions) -> AnalysisResult:
@@ -256,11 +270,14 @@ def _produce(
     language = package.language
     voice_id = options.voices.get(language) or default_voice_id(language)
 
-    key = cache.digest(RENDER_VERSION, package.model_dump(), voice_id, options.model_dump(exclude={"languages", "voices", "review_script", "brief"}))
+    skip = {"languages", "voices", "review_script", "brief", "make_thumbnails"}
+    key = cache.digest(RENDER_VERSION, package.model_dump(exclude={"thumbnail_texts"}), voice_id, options.model_dump(exclude=skip))
     done_file = lang_dir / "rendered.json"
     finished = _finished_render(done_file, key)
     if finished:
         run.log(f"The {language} video is already rendered")
+        _thumbnails(run, source, analysis, package, export_dir, finished)
+        cache.write_atomic(done_file, json.dumps({"key": key, "outputs": finished}, ensure_ascii=False))
         return finished
 
     if iso_of(language) != "en":
@@ -322,16 +339,7 @@ def _produce(
             source_rights=options.source_rights,
             log=run.log,
         )
-    if options.make_thumbnails:
-        with run.timed("thumbnails"):
-            try:
-                rendered["thumbnails"] = make_thumbnails(
-                    source, analysis, package, export_dir, color=options.caption_color
-                )
-            except JobCancelled:
-                raise
-            except Exception as exc:
-                run.log(f"{WARNING} thumbnails were not made: {exc}")
+    _thumbnails(run, source, analysis, package, export_dir, rendered)
     rendered.update(
         title=package.title,
         description=package.description,
@@ -342,6 +350,29 @@ def _produce(
     )
     cache.write_atomic(done_file, json.dumps({"key": key, "outputs": rendered}, ensure_ascii=False))
     return rendered
+
+
+def _thumbnails(
+    run: _Run, source: Path, analysis: AnalysisResult, package: ScriptPackage, export_dir: Path, outputs: dict
+) -> None:
+    """Kept apart from the video, so new words on a thumbnail do not render the video again."""
+    options = run.job.options
+    if not options.make_thumbnails:
+        return
+    key = cache.digest(THUMBNAIL_VERSION, package.thumbnail_texts, package.title, options.caption_color, options.output_format)
+    made = outputs.get("thumbnails") or []
+    if made and outputs.get("thumbnails_key") == key and all(Path(item).exists() for item in made):
+        return
+    with run.timed("thumbnails"):
+        try:
+            outputs["thumbnails"] = make_thumbnails(
+                source, analysis, package, export_dir, color=options.caption_color, output_format=options.output_format
+            )
+            outputs["thumbnails_key"] = key
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            run.log(f"{WARNING} thumbnails were not made: {exc}")
 
 
 def _finished_render(path: Path, key: str) -> dict | None:
