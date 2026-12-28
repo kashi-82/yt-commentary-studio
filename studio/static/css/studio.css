@@ -29,6 +29,19 @@ h1 { font-size: 40px; margin: 0 0 8px; letter-spacing: -0.03em; }
 .lede { color: var(--muted); max-width: 640px; margin: 0; line-height: 1.5; }
 h2 { margin: 0 0 16px; font-size: 20px; }
 
+.header-side { display: grid; gap: 10px; min-width: 280px; }
+.update-card {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 12px 14px;
+}
+.update-card p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.update-card button { width: auto; padding: 8px 12px; }
 .hw {
   min-width: 280px;
   background: var(--panel);
@@ -84,7 +97,20 @@ legend { color: var(--gold-2); padding: 0 6px; }
   padding: 8px;
 }
 .catalog-stats, .legend { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
-.catalog-tools { display: grid; grid-template-columns: 1.6fr 0.7fr 0.7fr; gap: 8px; margin-bottom: 8px; }
+.catalog-tools { display: grid; grid-template-columns: 1.8fr 0.8fr; gap: 8px; margin-bottom: 8px; }
+.gender-pills { display: flex; gap: 6px; align-items: center; }
+.gender-pills.compact { margin-top: 2px; }
+.gender-pill {
+  width: auto;
+  border: 1px solid var(--line);
+  background: #141a13;
+  color: var(--ink);
+  border-radius: 99px;
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.gender-pill.active { background: var(--gold); color: #1a1408; border-color: var(--gold); }
 .filter-pills { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 6px; }
 .filter-pills .pill {
   border: 1px solid var(--line);
@@ -162,13 +188,47 @@ button {
 button:disabled { opacity: 0.6; cursor: wait; }
 
 .empty { color: var(--muted); padding: 18px 0 24px; }
-.meter { height: 10px; background: #10140f; border-radius: 99px; overflow: hidden; }
-.meter span { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #c8923a, #f0d7a2); }
-.stage { color: var(--gold-2); font-weight: 700; margin: 12px 0 4px; }
-.stages { display: flex; gap: 8px; padding: 0; list-style: none; flex-wrap: wrap; }
-.stages li { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 4px 8px; }
-.stages li.active { color: #1a1408; background: var(--gold); border-color: var(--gold); }
-.stages li.done { color: var(--good); border-color: var(--good); }
+.progress-dash { display: grid; gap: 10px; margin-bottom: 12px; }
+.progress-meta { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.progress-meta strong { font-size: 22px; color: var(--gold-2); }
+.engine-badge {
+  border: 1px solid var(--line);
+  border-radius: 99px;
+  padding: 3px 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.meter { height: 12px; background: #10140f; border-radius: 99px; overflow: hidden; }
+.meter span { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #c8923a, #f0d7a2); transition: width 0.35s ease; }
+.stage { color: var(--gold-2); font-weight: 700; margin: 4px 0; }
+.stepper { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 0; list-style: none; }
+.stepper li {
+  font-size: 12px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 8px;
+  display: grid;
+  gap: 4px;
+}
+.stepper li span {
+  width: 22px;
+  height: 22px;
+  border-radius: 99px;
+  display: grid;
+  place-items: center;
+  background: #10140f;
+  color: var(--ink);
+  font-weight: 700;
+}
+.stepper li.active { color: #1a1408; background: var(--gold); border-color: var(--gold); animation: pulse 1.4s ease-in-out infinite; }
+.stepper li.active span { background: #1a1408; color: var(--gold); }
+.stepper li.done { color: var(--good); border-color: var(--good); }
+.stepper li.done span { background: var(--good); color: #10200c; }
+@keyframes pulse { 50% { filter: brightness(1.08); } }
+.log-drawer { margin-top: 8px; }
+.log-drawer summary { cursor: pointer; color: var(--gold-2); margin-bottom: 8px; }
+.download { display: inline-block; margin: 0 8px 8px 0; color: var(--gold-2); }
 .log {
   background: #10140f;
   border-radius: 12px;
@@ -198,7 +258,7 @@ button:disabled { opacity: 0.6; cursor: wait; }
 }
 
 @media (max-width: 960px) {
-  .grid, .row, .top, .catalog-tools, .voice-actions { grid-template-columns: 1fr; display: grid; }
+  .grid, .row, .top, .catalog-tools, .voice-actions, .stepper { grid-template-columns: 1fr; display: grid; }
   .lang-card { width: 100%; }
   h1 { font-size: 32px; }
 }

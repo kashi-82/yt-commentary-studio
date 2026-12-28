@@ -15,6 +15,13 @@ def test_index_serves_studio_ui() -> None:
     assert "🔥 Ultra-Realistic · ⭐ Top Pick" in response.text
     assert 'id="voiceSearch"' in response.text
     assert 'id="previewAudio"' in response.text
+    assert 'id="updateBtn"' in response.text
+    assert "Check / Update" in response.text
+    assert 'data-gender="male"' in response.text
+    assert 'data-gender="female"' in response.text
+    assert "Script &amp; EDL" in response.text
+    assert "Voice &amp; Master" in response.text
+    assert "Edit &amp; Export" in response.text
 
 
 def test_health_and_catalog() -> None:
@@ -61,6 +68,12 @@ def test_voices_endpoint_includes_tiers_and_sorts_premium_first() -> None:
     assert top
     assert all(item["tier"] in {"ultra", "recommended"} for item in top)
     assert all(item["badge"] in {"🔥", "⭐"} for item in top)
+    assert all(item["gender"] in {"male", "female"} for item in voices)
+    males = client.get("/api/voices", params={"gender": "male", "language": "en-US", "top": True}).json()["voices"]
+    females = client.get("/api/voices", params={"gender": "female"}).json()["voices"]
+    assert males and all(item["gender"] == "male" for item in males)
+    assert females and all(item["gender"] == "female" for item in females)
+    assert all(item["tier"] in {"ultra", "recommended"} for item in males)
 
 
 def test_catalog_search_for_additional_languages() -> None:
@@ -99,3 +112,13 @@ def test_preview_requires_voice_and_returns_audio(monkeypatch, tmp_path) -> None
 
 def test_missing_job_is_404() -> None:
     assert client.get("/api/jobs/does-not-exist").status_code == 404
+
+
+def test_update_status_reports_branch_and_commit() -> None:
+    health = client.get("/api/health").json()
+    assert health["revision"]["branch"]
+    assert health["revision"]["commit"]
+    status = client.get("/api/system/update-status").json()
+    assert status["branch"] == health["revision"]["branch"]
+    assert "behind" in status
+    assert "update_available" in status

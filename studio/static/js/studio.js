@@ -4,6 +4,8 @@ const state = {
   source: null,
   selected: { "en-US": true, "ur-PK": true },
   voices: {},
+  jobStartedAt: null,
+  elapsedTimer: null,
 };
 
 async function boot() {
@@ -13,9 +15,11 @@ async function boot() {
   ]);
   state.catalog = catalog;
   renderHealth(health);
+  renderRevision(health.revision);
   renderLanguages(catalog);
   bindForm();
   bindCatalogTools();
+  bindUpdateButton();
   await restoreJobs();
 }
 
@@ -25,6 +29,7 @@ async function restoreJobs() {
   if (!jobs.length) return;
   renderHistory(jobs);
   const latest = jobs[0];
+  state.jobStartedAt = (latest.created_at || Date.now() / 1000) * 1000;
   document.getElementById("jobEmpty").hidden = true;
   document.getElementById("jobLive").hidden = false;
   paintJob(latest);
@@ -77,11 +82,72 @@ function renderHealth(health) {
   `;
 }
 
+function renderRevision(revision) {
+  const label = document.getElementById("revisionLabel");
+  if (!revision) {
+    label.textContent = "Branch unknown";
+    return;
+  }
+  label.textContent = `${revision.branch || "unknown"} · ${revision.commit || "unknown"}`;
+}
+
+function bindUpdateButton() {
+  document.getElementById("updateBtn").addEventListener("click", checkOrUpdate);
+}
+
+async function checkOrUpdate() {
+  const button = document.getElementById("updateBtn");
+  button.disabled = true;
+  button.textContent = "Checking…";
+  try {
+    const status = await fetch("/api/system/update-status").then((r) => r.json());
+    renderRevision(status);
+    if (!status.update_available) {
+      button.textContent = "Up to date";
+      setTimeout(() => {
+        button.textContent = "Check / Update";
+        button.disabled = false;
+      }, 1600);
+      return;
+    }
+    button.textContent = "Updating…";
+    const result = await fetch("/api/system/update", { method: "POST" }).then(async (r) => {
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.detail || "Update failed");
+      return data;
+    });
+    renderRevision(result.after || status);
+    if (result.restart_required) {
+      button.textContent = "Restarting…";
+      await fetch("/api/system/restart", { method: "POST" });
+      setTimeout(() => window.location.reload(), 1800);
+      return;
+    }
+    button.textContent = "Updated";
+  } catch (err) {
+    alert(err.message);
+    button.textContent = "Check / Update";
+  } finally {
+    if (button.textContent !== "Restarting…") button.disabled = false;
+  }
+}
+
 function bindCatalogTools() {
-  ["voiceSearch", "engineFilter", "genderFilter", "pinnedOnly", "topOnly"].forEach((id) => {
+  ["voiceSearch", "engineFilter", "pinnedOnly", "topOnly"].forEach((id) => {
     document.getElementById(id).addEventListener("input", () => renderLanguages(state.catalog));
     document.getElementById(id).addEventListener("change", () => renderLanguages(state.catalog));
   });
+  document.querySelectorAll("#genderPills .gender-pill").forEach((pill) => {
+    pill.addEventListener("click", () => setGenderFilter(pill.dataset.gender || ""));
+  });
+}
+
+function setGenderFilter(gender) {
+  document.getElementById("genderFilter").value = gender;
+  document.querySelectorAll(".gender-pill").forEach((pill) => {
+    pill.classList.toggle("active", (pill.dataset.gender || "") === gender);
+  });
+  renderLanguages(state.catalog);
 }
 
 function catalogFilters() {
@@ -96,7 +162,7 @@ function catalogFilters() {
 
 function voiceMatches(voice, filters) {
   if (filters.engine && voice.engine !== filters.engine) return false;
-  if (filters.gender && voice.gender !== filters.gender) return false;
+  if (filters.gender && String(voice.gender || "").toLowerCase() !== filters.gender) return false;
   if (filters.topOnly && voice.tier !== "ultra" && voice.tier !== "recommended") return false;
   if (!filters.query) return true;
   const hay = [voice.label, voice.display_label, voice.voice, voice.engine, voice.gender, voice.locale, voice.country, voice.language_name, voice.tier, voice.badge]
@@ -193,7 +259,7 @@ function renderSelectedVoices(catalog) {
     let voices = catalog.voices[code] || [];
     if (filters.topOnly) voices = voices.filter((voice) => voice.tier === "ultra" || voice.tier === "recommended");
     if (filters.engine) voices = voices.filter((voice) => voice.engine === filters.engine);
-    if (filters.gender) voices = voices.filter((voice) => voice.gender === filters.gender);
+    if (filters.gender) voices = voices.filter((voice) => String(voice.gender || "").toLowerCase() === filters.gender);
     const current = state.voices[code] && voices.some((voice) => voice.id === state.voices[code]) ? state.voices[code] : (voices[0] && voices[0].id);
     if (current) state.voices[code] = current;
     const selectedVoice = voices.find((voice) => voice.id === current);
@@ -207,6 +273,11 @@ function renderSelectedVoices(catalog) {
       <article class="voice-card">
         <header><strong>${escapeHtml(lang.label)}</strong><span class="voice-tier">${escapeHtml(tierNote)}</span></header>
         <p class="legend">🔥 Ultra-Realistic · ⭐ Top Pick</p>
+        <div class="gender-pills compact" data-gender-pills-for="${escapeHtml(code)}">
+          <button type="button" class="gender-pill${filters.gender === "" ? " active" : ""}" data-gender="">All</button>
+          <button type="button" class="gender-pill${filters.gender === "male" ? " active" : ""}" data-gender="male">Male</button>
+          <button type="button" class="gender-pill${filters.gender === "female" ? " active" : ""}" data-gender="female">Female</button>
+        </div>
         <div class="voice-actions">
           <select data-voice-for="${escapeHtml(code)}">${options}</select>
           <button type="button" class="preview-btn" data-preview-for="${escapeHtml(code)}" ${current ? "" : "disabled"}>Preview</button>
@@ -223,6 +294,9 @@ function renderSelectedVoices(catalog) {
   });
   root.querySelectorAll("button[data-preview-for]").forEach((button) => {
     button.addEventListener("click", () => previewVoice(button.dataset.previewFor, button));
+  });
+  root.querySelectorAll("[data-gender-pills-for] .gender-pill").forEach((pill) => {
+    pill.addEventListener("click", () => setGenderFilter(pill.dataset.gender || ""));
   });
 }
 
@@ -293,6 +367,8 @@ async function onSubmit(event) {
     remove_vocals: document.getElementById("removeVocals").checked,
     duck_ambient: document.getElementById("duck").checked,
     enable_vision: document.getElementById("vision").checked,
+    cinematic_color: document.getElementById("cinematicColor").checked,
+    transition_sfx: document.getElementById("transitionSfx").checked,
   };
   const body = new FormData();
   body.append("video", video);
@@ -318,6 +394,7 @@ async function onSubmit(event) {
 
 function watchJob(jobId) {
   state.jobId = jobId;
+  state.jobStartedAt = Date.now();
   document.getElementById("jobEmpty").hidden = true;
   document.getElementById("jobLive").hidden = false;
   if (state.source) state.source.close();
@@ -332,19 +409,52 @@ function watchJob(jobId) {
   };
 }
 
+function stageGroup(stage) {
+  if (stage === "master") return "voice";
+  if (stage === "done") return "render";
+  return stage;
+}
+
+function formatElapsed(seconds) {
+  const total = Math.max(0, Math.floor(seconds || 0));
+  const mins = Math.floor(total / 60);
+  const secs = String(total % 60).padStart(2, "0");
+  return `${mins}:${secs}`;
+}
+
 function paintJob(job) {
-  document.getElementById("meterFill").style.width = `${Math.round((job.progress || 0) * 100)}%`;
+  const pct = Math.round((job.progress || 0) * 100);
+  document.getElementById("meterFill").style.width = `${pct}%`;
+  document.getElementById("progressPct").textContent = `${pct}%`;
   document.getElementById("stageLabel").textContent = `${job.status} · ${job.stage}`;
   document.getElementById("jobMessage").textContent = job.message || "";
+  const engineHit = [...(job.logs || [])].reverse().find((line) => /engine=/.test(line));
+  document.getElementById("engineBadge").textContent = engineHit
+    ? engineHit.split("engine=")[1].split(" ")[0]
+    : job.status === "completed"
+      ? "Export ready"
+      : "Engine pending";
+  if (!state.jobStartedAt) state.jobStartedAt = (job.created_at || Date.now() / 1000) * 1000;
+  const tick = () => {
+    const end = job.status === "completed" || job.status === "failed" ? (job.updated_at || Date.now() / 1000) * 1000 : Date.now();
+    document.getElementById("elapsedTimer").textContent = formatElapsed((end - state.jobStartedAt) / 1000);
+  };
+  tick();
+  if (state.elapsedTimer) clearInterval(state.elapsedTimer);
+  if (job.status === "queued" || job.status === "running") {
+    state.elapsedTimer = setInterval(tick, 500);
+  }
   const logBox = document.getElementById("logBox");
   logBox.textContent = (job.logs || []).join("\n");
   logBox.scrollTop = logBox.scrollHeight;
-  const order = ["analysis", "commentary", "voice", "master", "render"];
-  const current = order.indexOf(job.stage);
+  const order = ["analysis", "commentary", "voice", "render"];
+  const current = order.indexOf(stageGroup(job.stage));
   document.querySelectorAll("#stageList li").forEach((li) => {
     const idx = order.indexOf(li.dataset.stage);
-    li.classList.toggle("active", li.dataset.stage === job.stage);
-    li.classList.toggle("done", job.status === "completed" || (current > idx && idx >= 0));
+    const done = job.status === "completed" || (current > idx && idx >= 0);
+    li.classList.toggle("active", li.dataset.stage === stageGroup(job.stage) && job.status !== "completed");
+    li.classList.toggle("done", done);
+    li.querySelector("span").textContent = done ? "✓" : String(idx + 1);
   });
 }
 
@@ -360,8 +470,8 @@ function paintOutputs(job) {
   if (empty) empty.remove();
   const langs = job.outputs?.languages || {};
   const html = Object.entries(langs).map(([lang, item]) => {
-    const long = item.long ? `<video controls src="/media/${job.id}/${lang}/long_16x9.mp4"></video>` : "";
-    const shorts = item.shorts ? `<video controls src="/media/${job.id}/${lang}/short_9x16.mp4"></video>` : "";
+    const long = item.long ? `<video controls src="/media/${job.id}/${lang}/long_16x9.mp4"></video><a class="download" href="/media/${job.id}/${lang}/long_16x9.mp4" download>Download 16:9</a>` : "";
+    const shorts = item.shorts ? `<video controls src="/media/${job.id}/${lang}/short_9x16.mp4"></video><a class="download" href="/media/${job.id}/${lang}/short_9x16.mp4" download>Download 9:16</a>` : "";
     const tags = (item.tags || []).join(", ");
     return `
       <article class="export-card">

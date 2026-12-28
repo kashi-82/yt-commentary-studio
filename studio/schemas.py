@@ -90,6 +90,8 @@ class JobOptions(BaseModel):
     background_music: str | None = None
     enable_vision: bool = True
     allow_fallback_tts: bool = True
+    cinematic_color: bool = True
+    transition_sfx: bool = True
 
 
 class JobRecord(BaseModel):

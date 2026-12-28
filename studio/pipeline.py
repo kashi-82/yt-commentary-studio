@@ -103,6 +103,8 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
             caption_style=options.caption_style,
             duck_ambient=options.duck_ambient,
             source_duration=analysis.duration,
+            cinematic_color=options.cinematic_color,
+            transition_sfx=options.transition_sfx,
             log=log,
         )
         rendered["title"] = package.title

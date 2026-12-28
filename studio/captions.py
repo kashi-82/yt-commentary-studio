@@ -46,11 +46,11 @@ def write_ass(
     use_karaoke = karaoke if karaoke is not None else ("Karaoke" in style or height > width)
     play_res = f"{width}x{height}"
     fontsize = 78 if height > width else 58
-    margin_v = 180 if height > width else 78
+    margin_v = 196 if height > width else 86
     alignment = 2
     primary = "&H00FFFFFF"
     highlight = "&H0000D7FF"
-    outline = 4 if height > width else 3
+    outline = 5 if height > width else 4
 
     header = f"""[Script Info]
 Title: YT Commentary Studio
@@ -62,9 +62,9 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font},{fontsize},{primary},{highlight},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{outline},1,{alignment},60,60,{margin_v},1
-Style: Chapter,{font},{max(fontsize - 10, 28)},&H0000E5FF,&H0000E5FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,0,8,40,40,50,1
-Style: LowerThird,{font},{max(fontsize - 16, 24)},&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,0,0,0,0,100,100,0,0,1,2,0,1,50,50,80,1
+Style: Default,{font},{fontsize},{primary},{highlight},&H00000000,&H90000000,-1,0,0,0,100,100,0,0,1,{outline},2,{alignment},70,70,{margin_v},1
+Style: Chapter,{font},{max(fontsize - 12, 26)},&H0000E5FF,&H0000E5FF,&H00101010,&H96000000,-1,0,0,0,100,100,0,0,3,0,0,8,48,48,54,1
+Style: LowerThird,{font},{max(fontsize - 18, 22)},&H00FFFFFF,&H00FFFFFF,&H00101010,&HA0000000,-1,0,0,0,100,100,0,0,3,0,0,1,56,56,92,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -79,12 +79,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if cue.chapter:
             events.append(
                 f"Dialogue: 1,{_ass_time(cue.start)},{_ass_time(min(cue.start + 2.4, cue.end))},"
-                f"Chapter,,0,0,0,,{_escape(cue.chapter)}"
+                f"Chapter,,0,0,0,,{{\\fad(160,180)}}{_escape(cue.chapter)}"
             )
         if cue.lower_third:
             events.append(
                 f"Dialogue: 1,{_ass_time(cue.start)},{_ass_time(min(cue.start + 3.0, cue.end))},"
-                f"LowerThird,,0,0,0,,{_escape(cue.lower_third)}"
+                f"LowerThird,,0,0,0,,{{\\fad(180,200)}}{_escape(cue.lower_third)}"
             )
 
     dest.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
@@ -104,7 +104,7 @@ def _clean_events(words: list[WordTiming], *, rtl: bool) -> list[str]:
         if rtl:
             text = r"{\an2}" + text
         events.append(
-            f"Dialogue: 0,{_ass_time(bucket[0].start)},{_ass_time(bucket[-1].end)},Default,,0,0,0,,{_escape(text)}"
+            f"Dialogue: 0,{_ass_time(bucket[0].start)},{_ass_time(bucket[-1].end)},Default,,0,0,0,,{{\\fad(90,90)}}{_escape(text)}"
         )
 
     for word in words:
@@ -135,6 +135,6 @@ def _karaoke_events(words: list[WordTiming], *, rtl: bool) -> list[str]:
             text = r"{\an2}" + text
         end = word.end if word.end > word.start else word.start + 0.12
         events.append(
-            f"Dialogue: 0,{_ass_time(word.start)},{_ass_time(end)},Default,,0,0,0,,{text}"
+            f"Dialogue: 0,{_ass_time(word.start)},{_ass_time(end)},Default,,0,0,0,,{{\\fad(60,40)}}{text}"
         )
     return events

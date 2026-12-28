@@ -376,7 +376,9 @@ def search_catalog(
     data = catalog()
     needle = (query or "").strip().lower()
     engine = (engine or "").strip().lower() or None
-    gender = (gender or "").strip().lower() or None
+    gender = normalize_gender(gender) if gender else None
+    if gender == "unknown":
+        gender = None
     languages = []
     voices: dict[str, list[dict[str, Any]]] = {}
     for lang in data["languages"]:
@@ -589,11 +591,21 @@ def classify_voice(engine: str, voice: str) -> tuple[str, str]:
     return "standard", ""
 
 
+def normalize_gender(value: str | None) -> str:
+    raw = (value or "").strip().lower()
+    if raw.startswith("f"):
+        return "female"
+    if raw.startswith("m"):
+        return "male"
+    return raw or "unknown"
+
+
 def _decorate_voice(voice: dict[str, Any]) -> dict[str, Any]:
     tier, badge = classify_voice(str(voice.get("engine") or ""), str(voice.get("voice") or ""))
     decorated = dict(voice)
     decorated["tier"] = tier
     decorated["badge"] = badge
+    decorated["gender"] = normalize_gender(str(voice.get("gender") or ""))
     decorated["display_label"] = _display_label(decorated)
     decorated["label"] = decorated["display_label"]
     return decorated
@@ -601,7 +613,7 @@ def _decorate_voice(voice: dict[str, Any]) -> dict[str, Any]:
 
 def _display_label(voice: dict[str, Any]) -> str:
     badge = voice.get("badge") or ""
-    gender = voice.get("gender") or "Unknown"
+    gender = str(voice.get("gender") or "unknown").title()
     engine = "Kokoro" if voice.get("engine") == "kokoro" else "Edge"
     tier_label = TIER_LABEL.get(str(voice.get("tier") or "standard"), "Standard")
     raw = str(voice.get("voice") or "")

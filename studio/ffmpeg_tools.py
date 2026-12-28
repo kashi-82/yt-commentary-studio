@@ -170,6 +170,57 @@ def concat_wavs(paths: Sequence[Path], dest: Path) -> Path:
     return dest
 
 
+def make_multiscene_video(
+    dest: Path,
+    *,
+    scenes: int = 6,
+    scene_duration: float = 3.0,
+    width: int = 640,
+    height: int = 360,
+    fps: int = 24,
+) -> Path:
+    """Create a moving multi-scene clip so freeze detection cannot hide in flat color."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    parts: list[Path] = []
+    work = dest.parent / f"{dest.stem}_scenes"
+    work.mkdir(parents=True, exist_ok=True)
+    hues = [0, 40, 90, 140, 200, 260, 310]
+    for index in range(max(scenes, 2)):
+        part = work / f"scene_{index:02d}.mp4"
+        hue = hues[index % len(hues)]
+        run_ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                f"testsrc2=size={width}x{height}:rate={fps}:duration={scene_duration}",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency={220 + index * 30}:sample_rate=24000:duration={scene_duration}",
+                "-vf",
+                f"hue=h={hue},drawtext=text='SCENE {index + 1}':x=24:y=24:fontsize=28:fontcolor=white:box=1:boxcolor=black@0.45",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(part),
+            ]
+        )
+        parts.append(part)
+    list_file = work / "concat.txt"
+    lines = []
+    for path in parts:
+        escaped = str(path.resolve()).replace("\\", "/").replace("'", r"'\''")
+        lines.append(f"file '{escaped}'")
+    list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    run_ffmpeg(["-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy", str(dest)])
+    return dest
+
+
 def make_synthetic_video(
     dest: Path,
     *,

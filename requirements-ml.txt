@@ -3,6 +3,8 @@
 # so the CUDA wheel matches the installed NVIDIA driver.
 
 faster-whisper>=1.1.0
+# Pin below 19 so faster-whisper 1.2.1 never hits the PyAV metadata_errors TypeError.
+av>=11,<19
 kokoro-onnx>=0.4.9
 onnxruntime>=1.19.0
 demucs>=4.0.1

@@ -45,6 +45,7 @@ def build_commentary(
     package = generate_script(analysis, language=language, style=style, log=log)
     if not package.cues:
         package.cues = build_fallback_cues(analysis, package)
+    package = ensure_coverage(package, analysis, language=language, style=style, log=log)
     return package
 
 
@@ -74,6 +75,127 @@ def summarize_scenes(scenes: list[SceneCut], *, log: LogFn | None = None) -> lis
     return updated
 
 
+WORDS_PER_SECOND = {
+    "en": 2.45,
+    "es": 2.50,
+    "fr": 2.40,
+    "de": 2.25,
+    "pt": 2.40,
+    "it": 2.40,
+    "ur": 2.20,
+    "hi": 2.20,
+    "ar": 2.15,
+    "tr": 2.25,
+    "id": 2.35,
+    "ru": 2.20,
+    "ja": 3.10,
+    "ko": 2.90,
+    "zh": 3.20,
+}
+
+
+def words_per_second(language: str) -> float:
+    return WORDS_PER_SECOND.get(iso_of(language), 2.35)
+
+
+def spoken_units(text: str, language: str) -> int:
+    iso = iso_of(language)
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return 0
+    if iso in {"ja", "zh", "ko"}:
+        compact = re.sub(r"\s+", "", cleaned)
+        return max(len(compact) // 2, 1)
+    return max(len(cleaned.split()), 1)
+
+
+def target_word_count(duration: float, language: str) -> int:
+    return max(int(round(max(duration, 1.0) * words_per_second(language))), 12)
+
+
+def timeline_coverage(cues: list[EditCue], source_duration: float) -> float:
+    if source_duration <= 0:
+        return 1.0
+    spans = sorted(
+        (max(0.0, cue.source_start), min(source_duration, max(cue.source_end, cue.source_start)))
+        for cue in cues
+    )
+    covered = 0.0
+    cursor = 0.0
+    for start, end in spans:
+        if end <= cursor:
+            continue
+        covered += end - max(start, cursor)
+        cursor = max(cursor, end)
+    return min(covered / source_duration, 1.0)
+
+
+def script_coverage(package: ScriptPackage, analysis: AnalysisResult) -> float:
+    source_duration = max(analysis.duration, 0.1)
+    spoken = spoken_units(package.script, package.language) / max(words_per_second(package.language), 0.1)
+    spoken_ratio = min(spoken / source_duration, 1.0)
+    cue_ratio = timeline_coverage(package.cues, source_duration) if package.cues else 0.0
+    last_end = max((cue.source_end for cue in package.cues), default=0.0)
+    reach = min(last_end / source_duration, 1.0)
+    return min(spoken_ratio, max(cue_ratio, reach))
+
+
+def _scene_windows(analysis: AnalysisResult) -> list[SceneCut]:
+    scenes = list(analysis.scenes or [])
+    duration = max(analysis.duration, 1.0)
+    if not scenes:
+        windows: list[SceneCut] = []
+        cursor = 0.0
+        index = 0
+        while cursor < duration - 0.05:
+            end = min(duration, cursor + 4.0)
+            windows.append(SceneCut(index=index, start=cursor, end=end, summary=f"Scene {index + 1}"))
+            cursor = end
+            index += 1
+        return windows
+    # Split very long scenes so a 7B model still narrates every stretch of footage.
+    expanded: list[SceneCut] = []
+    for scene in scenes:
+        start = scene.start
+        while start < scene.end - 0.05:
+            end = min(scene.end, start + 8.0)
+            expanded.append(
+                SceneCut(
+                    index=len(expanded),
+                    start=start,
+                    end=end,
+                    keyframe=scene.keyframe,
+                    summary=scene.summary,
+                )
+            )
+            start = end
+    return expanded or [SceneCut(index=0, start=0.0, end=duration, summary="full source")]
+
+
+def _chunk_scenes(scenes: list[SceneCut], window: float = 45.0) -> list[list[SceneCut]]:
+    chunks: list[list[SceneCut]] = []
+    current: list[SceneCut] = []
+    chunk_start = scenes[0].start if scenes else 0.0
+    for scene in scenes:
+        if current and scene.end - chunk_start > window:
+            chunks.append(current)
+            current = []
+            chunk_start = scene.start
+        current.append(scene)
+    if current:
+        chunks.append(current)
+    return chunks or [scenes]
+
+
+def _transcript_for_window(analysis: AnalysisResult, start: float, end: float) -> str:
+    bits = [
+        segment.text.strip()
+        for segment in analysis.transcript
+        if segment.text and segment.end >= start and segment.start <= end
+    ]
+    return " ".join(bits).strip()
+
+
 def generate_script(
     analysis: AnalysisResult,
     *,
@@ -92,8 +214,7 @@ def generate_script(
                 _load,
                 unloader=lambda _m: unload_ollama(settings.ollama_script_model),
             ):
-                raw = _ollama_script(analysis, language=language, style=style)
-            parsed = _parse_script_json(raw, language=language, style=style, analysis=analysis)
+                parsed = _ollama_script_chunked(analysis, language=language, style=style, log=log)
             if parsed:
                 return parsed
             log("Ollama JSON parse failed; using structured fallback script")
@@ -108,18 +229,38 @@ def fallback_script(analysis: AnalysisResult, *, language: str, style: str) -> S
     lang_label = language_info(language).get("label", language)
     topic = _topic_from_analysis(analysis)
     hook = _localized_hook(language, topic, style)
-    beats = []
-    scenes = analysis.scenes or []
-    if not scenes:
-        scenes = []
-    source_bits = [s.text for s in analysis.transcript if s.text][:6]
-    if not source_bits:
-        source_bits = [scene.summary or f"scene {scene.index + 1}" for scene in scenes] or [topic]
-
-    for i, bit in enumerate(source_bits):
-        beats.append(_localized_beat(language, i, bit, style))
+    scenes = _scene_windows(analysis)
+    beats: list[str] = []
+    wps = words_per_second(language)
+    for index, scene in enumerate(scenes):
+        bit = (
+            _transcript_for_window(analysis, scene.start, scene.end)
+            or scene.summary
+            or f"scene {scene.index + 1}"
+        )
+        beat = _scene_beat(language, index, bit, style)
+        need = max(int((scene.end - scene.start) * wps), 8)
+        extra = 0
+        while spoken_units(beat, language) < need and extra < 3:
+            extra += 1
+            beat = f"{beat} {_scene_beat(language, index + extra, bit, style)}"
+        beats.append(beat)
 
     script = " ".join([hook, *beats])
+    target = target_word_count(analysis.duration, language)
+    # Keep writing until the spoken length can cover the source timeline.
+    guard = 0
+    while spoken_units(script, language) < int(target * 0.9) and guard < 12:
+        scene = scenes[guard % len(scenes)]
+        bit = scene.summary or _transcript_for_window(analysis, scene.start, scene.end) or topic
+        extra_beat = _scene_beat(language, len(beats) + guard, bit, style)
+        beats.append(extra_beat)
+        script = " ".join([hook, *beats])
+        guard += 1
+    if spoken_units(script, language) > int(target * 1.25):
+        beats = [_trim_to_units(beat, max(int(target / max(len(beats), 1)), 8), language) for beat in beats]
+        script = " ".join([hook, *beats])
+
     title = _localized_title(language, topic, style)
     description = (
         f"{title}\n\n{hook}\n\n"
@@ -143,37 +284,78 @@ def fallback_script(analysis: AnalysisResult, *, language: str, style: str) -> S
 
 
 def build_fallback_cues(analysis: AnalysisResult, package: ScriptPackage) -> list[EditCue]:
-    scenes = analysis.scenes or [
-        SceneCut(index=0, start=0.0, end=max(analysis.duration, 1.0), summary="full source")
-    ]
+    scenes = _scene_windows(analysis)
     lines = [package.hook, *package.beats] if package.beats else [package.script]
     lines = [ln.strip() for ln in lines if ln and ln.strip()]
     if not lines:
         lines = [package.script or "Watch closely."]
+    # Spread narration across every scene window so the source timeline is covered.
+    while len(lines) < len(scenes):
+        lines.append(lines[-1])
     cues: list[EditCue] = []
     cursor = 0.0
     pans = ["left", "right", "up", "center", "down"]
+    source_duration = max(analysis.duration, 1.0)
     for i, line in enumerate(lines):
-        scene = scenes[i % len(scenes)]
-        words = max(len(line.split()), 4)
-        dur = max(words * 0.38, 1.6)
+        scene = scenes[min(i, len(scenes) - 1)] if i < len(scenes) else scenes[-1]
+        if i >= len(scenes):
+            # Extra beats continue through the last stretch instead of freezing one scene.
+            scene = scenes[i % len(scenes)]
+        units = max(spoken_units(line, package.language), 4)
+        dur = max(units / words_per_second(package.language), 1.6)
+        source_start = scene.start if i < len(scenes) else min(scene.start, source_duration - 0.4)
+        source_end = max(scene.end, source_start + 0.4)
         cues.append(
             EditCue(
                 start=cursor,
                 end=cursor + dur,
-                source_start=scene.start,
-                source_end=max(scene.end, scene.start + 0.4),
+                source_start=source_start,
+                source_end=min(source_end, source_duration),
                 narration=line,
                 zoom=1.12 if i == 0 or i % 3 == 0 else 1.07,
                 pan=pans[i % len(pans)],
                 punch_in=(i == 0 or i % 4 == 0),
                 emphasis=[w for w in line.split() if len(w) > 5][:3],
                 chapter=f"Part {i + 1}" if i == 0 or i % 3 == 0 else None,
-                lower_third=scene.summary[:48] if scene.summary else None,
+                lower_third=(scene.summary or "")[:48] or None,
             )
         )
         cursor += dur
+    if cues:
+        # Stretch cue source windows so the last cue reaches the end of the source.
+        cues[0].source_start = 0.0
+        cues[-1].source_end = source_duration
+        if len(cues) >= 2:
+            span = source_duration / len(cues)
+            for index, cue in enumerate(cues):
+                cue.source_start = min(index * span, max(source_duration - 0.4, 0.0))
+                cue.source_end = source_duration if index == len(cues) - 1 else min(source_duration, (index + 1) * span + 0.15)
     return cues
+
+
+def ensure_coverage(
+    package: ScriptPackage,
+    analysis: AnalysisResult,
+    *,
+    language: str,
+    style: str,
+    log: LogFn | None = None,
+) -> ScriptPackage:
+    log = log or (lambda _msg: None)
+    coverage = script_coverage(package, analysis)
+    if coverage >= 0.75 and package.cues:
+        log(f"Commentary coverage {coverage:.0%} of {analysis.duration:.1f}s source")
+        return package
+    log(f"Coverage {coverage:.0%} is below 75%; expanding commentary across remaining scenes")
+    filler = fallback_script(analysis, language=language, style=style)
+    if spoken_units(package.script, language) < spoken_units(filler.script, language):
+        package.script = f"{package.script} {filler.script}".strip()
+        package.beats = list(package.beats) + list(filler.beats)
+        if not package.hook:
+            package.hook = filler.hook
+    package.cues = build_fallback_cues(analysis, package)
+    log(f"Expanded commentary coverage to {script_coverage(package, analysis):.0%}")
+    return package
 
 
 def _ollama_ready() -> bool:
@@ -201,18 +383,68 @@ def _vision_caption(image: Path, scene: SceneCut) -> str:
     return (response.json().get("response") or "").strip()
 
 
-def _ollama_script(analysis: AnalysisResult, *, language: str, style: str) -> str:
+def _ollama_script_chunked(
+    analysis: AnalysisResult,
+    *,
+    language: str,
+    style: str,
+    log: LogFn | None = None,
+) -> ScriptPackage | None:
+    log = log or (lambda _msg: None)
+    scenes = _scene_windows(analysis)
+    chunks = _chunk_scenes(scenes, window=45.0)
+    packages: list[ScriptPackage] = []
+    for index, chunk in enumerate(chunks):
+        log(f"Writing commentary window {index + 1}/{len(chunks)} ({chunk[0].start:.1f}-{chunk[-1].end:.1f}s)")
+        raw = _ollama_script(analysis, language=language, style=style, scenes=chunk, window_index=index)
+        parsed = _parse_script_json(raw, language=language, style=style, analysis=analysis)
+        if parsed:
+            packages.append(parsed)
+    if not packages:
+        return None
+    merged = packages[0]
+    for extra in packages[1:]:
+        merged.script = f"{merged.script} {extra.script}".strip()
+        merged.beats.extend(extra.beats)
+        merged.cues.extend(extra.cues)
+        if extra.title and merged.title == "Untitled commentary":
+            merged.title = extra.title
+    if not merged.cues:
+        merged.cues = build_fallback_cues(analysis, merged)
+    return merged
+
+
+def _ollama_script(
+    analysis: AnalysisResult,
+    *,
+    language: str,
+    style: str,
+    scenes: list[SceneCut] | None = None,
+    window_index: int = 0,
+) -> str:
     lang_label = language_info(language).get("label", language)
+    window = scenes or analysis.scenes
     scene_lines = [
         f"- {s.start:.2f}-{s.end:.2f}s: {s.summary or 'untitled scene'}"
-        for s in analysis.scenes
+        for s in window
     ]
-    transcript = analysis.full_text[:4000] or "(no speech detected)"
+    window_start = window[0].start if window else 0.0
+    window_end = window[-1].end if window else analysis.duration
+    transcript = _transcript_for_window(analysis, window_start, window_end) or analysis.full_text[:4000] or "(no speech detected)"
+    target_words = target_word_count(max(window_end - window_start, 1.0), language)
+    hook_line = (
+        "Open with a 3-5 second curiosity/stakes hook."
+        if window_index == 0
+        else "Continue the narration from the previous window without repeating the hook."
+    )
     prompt = f"""
 You are a senior YouTube commentary writer. Write ORIGINAL {lang_label} narration.
 Do NOT literally translate. Adapt culture, idioms, and spoken rhythm for native {lang_label} viewers.
 Style: {style} ({STYLE_GUIDE.get(style, style)}).
-Open with a 3-5 second curiosity/stakes hook.
+{hook_line}
+Cover EVERY scene in this window from {window_start:.2f}s to {window_end:.2f}s.
+Write about {target_words} spoken words so the narration lasts as long as this footage.
+Never summarize the whole video in two sentences.
 Return ONLY valid JSON with keys:
 hook, script, beats (array of spoken paragraphs), title, description, tags (array),
 cues (array of objects with start, end, source_start, source_end, narration, zoom, pan,
@@ -221,6 +453,7 @@ Cue start/end are commentary timeline seconds. source_start/source_end refer to 
 zoom is 1.04-1.18. pan is left|right|up|down|center.
 
 SOURCE DURATION: {analysis.duration:.2f}
+WINDOW: {window_start:.2f}-{window_end:.2f}
 TRANSCRIPT:
 {transcript}
 
@@ -347,6 +580,31 @@ def _localized_hook(language: str, topic: str, style: str) -> str:
         }
         return explain.get(iso, hook)
     return hook
+
+
+def _scene_beat(language: str, index: int, bit: str, style: str) -> str:
+    iso = iso_of(language)
+    cleaned = bit.strip().rstrip(".!?")[:140]
+    templates = {
+        "en": "Scene {n}: {bit}. Watch what changes here and why it matters.",
+        "ur": "منظر {n}: {bit}۔ یہاں جو بدلتا ہے اسے غور سے دیکھیں۔",
+        "hi": "दृश्य {n}: {bit}। यहाँ जो बदलता है, उसे ध्यान से देखें।",
+        "ar": "المشهد {n}: {bit}. راقب ما الذي يتغيّر هنا ولماذا يهم.",
+        "es": "Escena {n}: {bit}. Mira qué cambia aquí y por qué importa.",
+    }
+    template = templates.get(iso) or "Scene {n}: {bit}. Watch what changes here and why it matters."
+    return template.format(n=index + 1, bit=cleaned)
+
+
+def _trim_to_units(text: str, limit: int, language: str) -> str:
+    iso = iso_of(language)
+    if iso in {"ja", "zh", "ko"}:
+        compact = text.strip()
+        return compact[: max(limit * 2, 8)]
+    words = text.split()
+    if len(words) <= limit:
+        return text
+    return " ".join(words[:limit]).rstrip(".,;:") + "."
 
 
 def _localized_beat(language: str, index: int, bit: str, style: str) -> str:

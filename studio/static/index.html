@@ -15,7 +15,16 @@
         <h1>YT Commentary Studio</h1>
         <p class="lede">Turn source footage into hook-first documentary, explainer, and storytelling videos with studio-mastered voices.</p>
       </div>
-      <div class="hw" id="hwCard">Checking hardware…</div>
+      <div class="header-side">
+        <div class="update-card" id="updateCard">
+          <div>
+            <strong>Studio build</strong>
+            <p id="revisionLabel">Checking branch…</p>
+          </div>
+          <button type="button" id="updateBtn">Check / Update</button>
+        </div>
+        <div class="hw" id="hwCard">Checking hardware…</div>
+      </div>
     </header>
 
     <main class="grid">
@@ -47,16 +56,17 @@
                 <option value="kokoro">Kokoro</option>
                 <option value="edge">Edge</option>
               </select>
-              <select id="genderFilter">
-                <option value="">Any gender</option>
-                <option value="Female">Female</option>
-                <option value="Male">Male</option>
-              </select>
             </div>
             <div class="filter-pills">
               <label class="check"><input type="checkbox" id="pinnedOnly" /> Pinned languages</label>
               <label class="check pill"><input type="checkbox" id="topOnly" /> Top Realistic Only</label>
+              <div class="gender-pills" id="genderPills" role="group" aria-label="Gender filter">
+                <button type="button" class="gender-pill active" data-gender="">All</button>
+                <button type="button" class="gender-pill" data-gender="male">Male</button>
+                <button type="button" class="gender-pill" data-gender="female">Female</button>
+              </div>
             </div>
+            <input type="hidden" id="genderFilter" value="" />
             <p class="legend" id="voiceLegend">🔥 Ultra-Realistic · ⭐ Top Pick</p>
             <div class="pinned-row" id="pinnedRow"></div>
             <div class="lang-list" id="langGrid"></div>
@@ -86,6 +96,8 @@
             <label class="check"><input type="checkbox" id="removeVocals" checked /> Strip original narration (Demucs) and keep ambience</label>
             <label class="check"><input type="checkbox" id="duck" checked /> Duck ambient audio under the new commentary</label>
             <label class="check"><input type="checkbox" id="vision" checked /> Analyze keyframes with local vision (Ollama)</label>
+            <label class="check"><input type="checkbox" id="cinematicColor" checked /> Cinematic color polish</label>
+            <label class="check"><input type="checkbox" id="transitionSfx" checked /> Subtle transition whoosh under the voice</label>
             <label>Optional background music
               <input type="file" id="music" accept="audio/*" />
             </label>
@@ -99,17 +111,26 @@
         <h2>Live job</h2>
         <div id="jobEmpty" class="empty">No job running. Upload a clip to start.</div>
         <div id="jobLive" hidden>
-          <div class="meter"><span id="meterFill"></span></div>
-          <p class="stage" id="stageLabel">Queued</p>
-          <p id="jobMessage"></p>
-          <ol class="stages" id="stageList">
-            <li data-stage="analysis">1. Analyze</li>
-            <li data-stage="commentary">2. Script</li>
-            <li data-stage="voice">3. Voice</li>
-            <li data-stage="master">4. Master</li>
-            <li data-stage="render">5. Render</li>
-          </ol>
-          <pre class="log" id="logBox"></pre>
+          <div class="progress-dash">
+            <div class="progress-meta">
+              <strong id="progressPct">0%</strong>
+              <span id="elapsedTimer">0:00</span>
+              <span class="engine-badge" id="engineBadge">Engine pending</span>
+            </div>
+            <div class="meter"><span id="meterFill"></span></div>
+            <ol class="stepper" id="stageList">
+              <li data-stage="analysis"><span>1</span> Analyze</li>
+              <li data-stage="commentary"><span>2</span> Script &amp; EDL</li>
+              <li data-stage="voice"><span>3</span> Voice &amp; Master</li>
+              <li data-stage="render"><span>4</span> Edit &amp; Export</li>
+            </ol>
+            <p class="stage" id="stageLabel">Queued</p>
+            <p id="jobMessage"></p>
+          </div>
+          <details class="log-drawer" open>
+            <summary>Live log</summary>
+            <pre class="log" id="logBox"></pre>
+          </details>
         </div>
 
         <h2>Exports</h2>

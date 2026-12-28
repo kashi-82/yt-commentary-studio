@@ -17,6 +17,7 @@ from studio.jobs import store
 from studio.schemas import JobOptions, PreviewRequest
 from studio.voices import catalog, language_info, resolve_language, search_catalog, voices_payload
 from studio.tts.router import TTSRouter
+from studio.updater import apply_update, current_revision, update_status
 from studio.vram import vram_manager
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -35,6 +36,7 @@ def health() -> dict:
     report = system_report()
     report["version"] = __version__
     report["vram"] = vram_manager.snapshot()
+    report["revision"] = current_revision()
     return report
 
 
@@ -140,6 +142,42 @@ def _preview_line(language: str) -> str:
         "it": "Questa è un'anteprima della voce di commento.",
     }
     return lines.get(iso, lines["en"])
+
+
+@app.get("/api/system/update-status")
+def system_update_status() -> dict:
+    return update_status(fetch=True)
+
+
+@app.post("/api/system/update")
+def system_update() -> dict:
+    running = [job.id for job in store.list() if job.status in {"queued", "running"}]
+    if running:
+        raise HTTPException(409, "A render is running. Wait for it to finish before updating.")
+    result = apply_update()
+    if not result["ok"]:
+        raise HTTPException(500, result.get("detail") or "Update failed")
+    return result
+
+
+@app.post("/api/system/restart")
+def system_restart() -> dict:
+    running = [job.id for job in store.list() if job.status in {"queued", "running"}]
+    if running:
+        raise HTTPException(409, "A render is running. Wait for it to finish before restarting.")
+
+    def _restart() -> None:
+        import os
+        import sys
+        import time
+
+        time.sleep(0.4)
+        os.execv(sys.executable, [sys.executable, "-m", "studio"])
+
+    import threading
+
+    threading.Thread(target=_restart, name="ytcs-restart", daemon=True).start()
+    return {"ok": True, "restarting": True}
 
 
 @app.get("/api/jobs")

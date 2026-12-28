@@ -39,6 +39,7 @@ def test_every_voice_has_tier_and_badge() -> None:
         for voice in items:
             assert voice["tier"] in allowed
             assert voice["badge"] == allowed[voice["tier"]]
+            assert voice["gender"] in {"male", "female"}
             if voice["badge"]:
                 assert voice["display_label"].startswith(voice["badge"])
             else:
