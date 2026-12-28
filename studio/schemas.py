@@ -11,7 +11,17 @@ OutputFormat = Literal["long", "shorts", "both"]
 CommentaryStyle = Literal["Documentary", "Storytelling", "Explainer", "High-Retention Hook"]
 # Beyond this range the voices start to slur or drag.
 VoiceSpeed = Annotated[float, Field(ge=0.75, le=1.5)]
-CaptionStyle = Literal["Documentary Clean", "Bold Word-Highlight Karaoke"]
+CaptionStyle = Literal[
+    "Documentary Clean",
+    "Bold Word-Highlight Karaoke",
+    "Impact Pop",
+    "Highlight Box",
+    "One Word Punch",
+    "Word Reveal",
+    "Neon Glow",
+    "Subtitle Bar",
+    "Cinematic Serif",
+]
 
 
 class WordTiming(BaseModel):
@@ -110,6 +120,7 @@ class JobOptions(BaseModel):
     voices: dict[str, str] = Field(default_factory=dict)
     style: CommentaryStyle = "Documentary"
     caption_style: CaptionStyle = "Documentary Clean"
+    caption_style_shorts: CaptionStyle = "Bold Word-Highlight Karaoke"
     remove_vocals: bool = True
     duck_ambient: bool = True
     background_music: str | None = None

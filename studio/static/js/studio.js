@@ -8,7 +8,44 @@ const state = {
   elapsedTimer: null,
   presets: [],
   editorJob: null,
+  editorDirty: false,
+  looks: [],
+  captions: { shorts: "Bold Word-Highlight Karaoke", long: "Documentary Clean" },
+  captionTarget: "shorts",
 };
+
+const SWATCHES = [["#ffd700", "Yellow"], ["#c8f04b", "Lime"], ["#4be0ff", "Cyan"], ["#ff6a45", "Orange"], ["#ff5fa2", "Pink"], ["#ffffff", "White"]];
+const STATUS = { queued: "Waiting", running: "Working", review: "Script ready for review", completed: "Finished", failed: "Failed", cancelled: "Cancelled" };
+const calm = matchMedia("(prefers-reduced-motion: reduce)");
+let toastTimer = 0;
+
+function notify(message) {
+  const toast = document.getElementById("toast");
+  toast.textContent = message;
+  // Shown again each time, so it also sits above an open dialog.
+  if (toast.matches(":popover-open")) toast.hidePopover();
+  toast.showPopover();
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toast.hidePopover(), 7000);
+}
+
+/** Yes or no, or a line of text when `value` is given. Resolves to null when cancelled. */
+function ask(text, { value, ok = "OK" } = {}) {
+  const dialog = document.getElementById("askDialog");
+  const input = document.getElementById("askInput");
+  document.getElementById("askText").textContent = text;
+  document.getElementById("askOk").textContent = ok;
+  input.hidden = value === undefined;
+  input.value = value ?? "";
+  dialog.returnValue = "cancel";
+  dialog.showModal();
+  if (!input.hidden) input.select();
+  return new Promise((resolve) => {
+    dialog.addEventListener("close", () => {
+      resolve(dialog.returnValue === "ok" ? (input.hidden ? true : input.value.trim()) : null);
+    }, { once: true });
+  });
+}
 
 const ACTIVE = ["queued", "running"];
 
@@ -35,8 +72,11 @@ async function boot() {
   state.catalog = catalog;
   renderHealth(health);
   renderRevision(health.revision);
+  bindCaptions();
   renderLanguages(catalog);
   bindForm();
+  bindNav();
+  loadLooks();
   bindCatalogTools();
   bindUpdateButton();
   bindPresets();
@@ -72,8 +112,8 @@ function renderHistory(jobs) {
   }
   history.hidden = !jobs.length;
   history.innerHTML = `<h3>Recent jobs</h3>` + jobs.slice(0, 8).map((job) => {
-    const langs = Object.keys(job.outputs?.languages || {}).join(", ") || "—";
-    return `<button type="button" class="history-item" data-job="${job.id}">${escapeHtml(job.source_name || "video")} · ${escapeHtml(job.status)} · ${escapeHtml(langs)} · ${job.id}</button>`;
+    const langs = Object.keys(job.outputs?.languages || {}).join(", ");
+    return `<button type="button" class="history-item" data-job="${job.id}"><b>${escapeHtml(job.source_name || "video")}</b><small><span class="status ${escapeHtml(job.status)}">${escapeHtml(STATUS[job.status] || job.status)}</span>${langs ? ` · ${escapeHtml(langs)}` : ""}</small></button>`;
   }).join("");
   history.querySelectorAll("button").forEach((button) => {
     button.addEventListener("click", async () => {
@@ -96,16 +136,12 @@ function renderHistory(jobs) {
 }
 
 function renderHealth(health) {
-  const gpu = health.gpu ? `${health.gpu.name} · ${Math.round(health.gpu.memory_total_mb)} MB` : "No NVIDIA GPU detected";
-  const encoder = health.encoder?.name || "unknown encoder";
-  document.getElementById("hwCard").innerHTML = `
-    <strong>This machine</strong>
-    ${gpu}<br />
-    Encoder: ${encoder}<br />
-    Ollama: ${health.ollama ? "online" : "offline — fallback scripts"}<br />
-    Whisper: ${health.faster_whisper ? "ready" : "not installed"} · Kokoro: ${health.kokoro_model ? "ready" : "Edge / fallback"}<br />
-    VRAM rule: one model at a time (${health.vram_budget_mb} MB budget)
-  `;
+  const line = (ok, text) => `<span class="${ok ? "" : "off"}">${escapeHtml(text)}</span>`;
+  document.getElementById("hwCard").innerHTML = `<b>${escapeHtml(health.gpu?.name || "No NVIDIA GPU")}</b>`
+    + line(health.encoder?.name, health.encoder?.name || "No video encoder")
+    + line(health.ollama, health.ollama ? "Script model ready" : "Ollama is offline")
+    + line(health.faster_whisper, health.faster_whisper ? "Transcription ready" : "Whisper not installed")
+    + line(health.kokoro_model, health.kokoro_model ? "Kokoro voices ready" : "Online voices only");
 }
 
 function renderRevision(revision) {
@@ -131,7 +167,7 @@ async function checkOrUpdate() {
     if (!status.update_available) {
       button.textContent = "Up to date";
       setTimeout(() => {
-        button.textContent = "Check / Update";
+        button.textContent = "Check for updates";
         button.disabled = false;
       }, 1600);
       return;
@@ -151,8 +187,8 @@ async function checkOrUpdate() {
     }
     button.textContent = "Updated";
   } catch (err) {
-    alert(err.message);
-    button.textContent = "Check / Update";
+    notify(err.message);
+    button.textContent = "Check for updates";
   } finally {
     if (button.textContent !== "Restarting…") button.disabled = false;
   }
@@ -261,18 +297,20 @@ function renderLanguages(catalog) {
 
 function groupedVoiceOptions(voices) {
   const groups = [
-    ["ultra", "🔥 Top Realistic & Premium"],
-    ["recommended", "⭐ Top Pick"],
-    ["standard", "All Voices"],
+    ["ultra", "Ultra realistic"],
+    ["recommended", "Top picks"],
+    ["standard", "More voices"],
   ];
   return groups.map(([tier, title]) => {
     const items = voices.filter((voice) => voice.tier === tier);
     if (!items.length) return "";
-    return `<optgroup label="${escapeHtml(title)}">${items.map((voice) => `<option value="${escapeHtml(voice.id)}">${escapeHtml(voice.display_label || voice.label)}</option>`).join("")}</optgroup>`;
+    return `<optgroup label="${escapeHtml(title)}">${items.map((voice) => `<option value="${escapeHtml(voice.id)}">${escapeHtml((voice.display_label || voice.label).replace(/^[^\p{L}\p{N}]+/u, ""))}</option>`).join("")}</optgroup>`;
   }).join("");
 }
 
 function renderSelectedVoices(catalog) {
+  syncCaptionLanguages();
+  renderSummary();
   const root = document.getElementById("selectedVoices");
   const filters = catalogFilters();
   const selected = Object.keys(state.selected);
@@ -288,29 +326,24 @@ function renderSelectedVoices(catalog) {
     if (filters.gender) voices = voices.filter((voice) => String(voice.gender || "").toLowerCase() === filters.gender);
     const current = state.voices[code] && voices.some((voice) => voice.id === state.voices[code]) ? state.voices[code] : (voices[0] && voices[0].id);
     if (current) state.voices[code] = current;
-    const selectedVoice = voices.find((voice) => voice.id === current);
-    const tierNote = selectedVoice?.badge
-      ? `${selectedVoice.badge} ${selectedVoice.tier === "ultra" ? "Ultra-Realistic" : "Top Pick"}`
-      : "Standard voice";
-    const options = voices.length
-      ? groupedVoiceOptions(voices)
-      : `<option value="">No matching voices</option>`;
+    const voice = voices.find((item) => item.id === current);
+    const note = !voice ? "" : voice.tier === "ultra" ? "Ultra realistic" : voice.tier === "recommended" ? "Top pick" : "Standard voice";
+    const options = voices.length ? groupedVoiceOptions(voices) : `<option value="">No matching voices</option>`;
     return `
       <article class="voice-card">
-        <header><strong>${escapeHtml(lang.label)}</strong><span class="voice-tier">${escapeHtml(tierNote)}</span></header>
-        <p class="legend">🔥 Ultra-Realistic · ⭐ Top Pick</p>
-        <div class="gender-pills compact" data-gender-pills-for="${escapeHtml(code)}">
-          <button type="button" class="gender-pill${filters.gender === "" ? " active" : ""}" data-gender="">All</button>
-          <button type="button" class="gender-pill${filters.gender === "male" ? " active" : ""}" data-gender="male">Male</button>
-          <button type="button" class="gender-pill${filters.gender === "female" ? " active" : ""}" data-gender="female">Female</button>
-        </div>
-        <div class="voice-actions">
-          <select data-voice-for="${escapeHtml(code)}">${options}</select>
-          <button type="button" class="preview-btn" data-preview-for="${escapeHtml(code)}" ${current ? "" : "disabled"}>Preview</button>
-        </div>
+        <header><strong>${escapeHtml(lang.label)}</strong><small>${note}</small></header>
+        <select data-voice-for="${escapeHtml(code)}" aria-label="Voice for ${escapeHtml(lang.label)}">${options}</select>
+        <button type="button" class="ghost" data-preview-for="${escapeHtml(code)}" ${current ? "" : "disabled"}>Preview</button>
+        <button type="button" class="icon-btn" data-remove="${escapeHtml(code)}" aria-label="Remove ${escapeHtml(lang.label)}">×</button>
       </article>
     `;
   }).join("");
+  root.querySelectorAll("[data-remove]").forEach((button) => {
+    button.addEventListener("click", () => {
+      delete state.selected[button.dataset.remove];
+      renderLanguages(catalog);
+    });
+  });
   root.querySelectorAll("select[data-voice-for]").forEach((select) => {
     select.value = state.voices[select.dataset.voiceFor] || select.value;
     select.addEventListener("change", () => {
@@ -320,9 +353,6 @@ function renderSelectedVoices(catalog) {
   });
   root.querySelectorAll("button[data-preview-for]").forEach((button) => {
     button.addEventListener("click", () => previewVoice(button.dataset.previewFor, button));
-  });
-  root.querySelectorAll("[data-gender-pills-for] .gender-pill").forEach((pill) => {
-    pill.addEventListener("click", () => setGenderFilter(pill.dataset.gender || ""));
   });
 }
 
@@ -347,7 +377,7 @@ async function previewVoice(language, button) {
     audio.src = URL.createObjectURL(blob);
     await audio.play();
   } catch (err) {
-    alert(err.message);
+    notify(err.message);
   } finally {
     button.disabled = false;
     button.textContent = "Preview";
@@ -369,27 +399,208 @@ function bindForm() {
   video.addEventListener("change", () => {
     showFiles(video.files);
   });
-  drop.addEventListener("dragover", (e) => e.preventDefault());
+  drop.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    drop.classList.add("over");
+  });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
   drop.addEventListener("drop", (e) => {
     e.preventDefault();
+    drop.classList.remove("over");
     if (e.dataTransfer.files[0]) {
       video.files = e.dataTransfer.files;
       showFiles(video.files);
     }
   });
-  document.getElementById("jobForm").addEventListener("submit", onSubmit);
+  const form = document.getElementById("jobForm");
+  form.addEventListener("submit", onSubmit);
+  form.addEventListener("input", renderSummary);
+  document.getElementById("formatChips").addEventListener("change", syncFormat);
+  const editor = document.getElementById("scriptEditor");
+  editor.addEventListener("input", () => { state.editorDirty = true; });
+  editor.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    leaveEditor();
+  });
+  syncFormat();
 }
 
 function showFiles(files) {
-  const names = [...files].map((file) => file.name);
-  document.getElementById("fileName").textContent =
-    names.length > 1 ? `${names.length} videos: ${names.join(", ")}` : names[0] || "MP4, MOV, MKV, WEBM";
+  const list = document.getElementById("fileList");
+  list.querySelectorAll("video").forEach((clip) => URL.revokeObjectURL(clip.src));
+  list.replaceChildren(...[...files].map((file) => {
+    const item = document.createElement("li");
+    item.innerHTML = `<video muted preload="metadata"></video><div><b></b><small></small></div>`;
+    const clip = item.querySelector("video");
+    clip.src = `${URL.createObjectURL(file)}#t=0.5`;
+    item.querySelector("b").textContent = file.name;
+    const size = file.size > 1e9 ? `${(file.size / 1e9).toFixed(1)} GB` : `${Math.max(file.size / 1e6, 0.1).toFixed(1)} MB`;
+    item.querySelector("small").textContent = size;
+    clip.addEventListener("loadedmetadata", () => {
+      if (Number.isFinite(clip.duration)) item.querySelector("small").textContent = `${formatElapsed(clip.duration)} · ${size}`;
+    });
+    return item;
+  }));
+  list.hidden = !files.length;
+  document.getElementById("dropTitle").textContent = files.length ? "Choose different videos" : "Drop your videos here, or click to choose";
+  renderSummary();
+}
+
+function outputFormat() {
+  return document.querySelector("input[name=format]:checked").value;
+}
+
+function renderSummary() {
+  const files = document.getElementById("video").files.length;
+  const languages = Object.keys(state.selected).length;
+  const format = { long: "Long-form", shorts: "Shorts", both: "Long-form and Shorts" }[outputFormat()];
+  document.getElementById("renderSummary").textContent = [
+    files ? `${files} video${files > 1 ? "s" : ""}` : "No video chosen yet",
+    `${languages} language${languages === 1 ? "" : "s"}`,
+    format,
+    `${speedText(document.getElementById("voiceSpeed").value)} voice`,
+  ].join(" · ");
+}
+
+/** The caption tabs follow the output format. */
+function syncFormat() {
+  const format = outputFormat();
+  const tabs = document.getElementById("captionTarget");
+  tabs.querySelectorAll("button").forEach((tab) => { tab.hidden = format !== "both" && tab.dataset.target !== format; });
+  setCaptionTarget(format === "both" ? state.captionTarget : format);
+  renderSummary();
+}
+
+function setCaptionTarget(target) {
+  state.captionTarget = target;
+  document.querySelectorAll("#captionTarget button").forEach((tab) => {
+    tab.classList.toggle("active", tab.dataset.target === target);
+    tab.setAttribute("aria-pressed", tab.dataset.target === target);
+  });
+  document.querySelector(".caption-stage").classList.toggle("long", target === "long");
+  paintLooks();
+}
+
+function captionSample(style, shape) {
+  const query = new URLSearchParams({
+    style,
+    shape,
+    color: document.getElementById("captionColor").value,
+    language: document.getElementById("captionLanguage").value || "en-US",
+  });
+  return `/api/caption-preview?${query}`;
+}
+
+async function loadLooks() {
+  try {
+    state.looks = (await api("/api/caption-styles")).styles;
+  } catch {
+    document.getElementById("captionLooks").innerHTML = `<p class="empty">Close the studio and start it again to load the caption styles.</p>`;
+    return;
+  }
+  const root = document.getElementById("captionLooks");
+  root.innerHTML = state.looks.map((look) => `
+    <label class="look">
+      <input type="radio" name="captionLook" value="${escapeHtml(look.name)}" />
+      <video muted loop playsinline preload="metadata" aria-hidden="true"></video>
+      <b>${escapeHtml(look.name)}</b><small>${escapeHtml(look.blurb)}</small>
+    </label>`).join("");
+  root.addEventListener("change", (event) => {
+    state.captions[state.captionTarget] = event.target.value;
+    paintLooks();
+  });
+  // Only the samples on screen play.
+  const watcher = new IntersectionObserver((entries) => entries.forEach(({ target, isIntersecting }) => {
+    target.dataset.seen = isIntersecting ? "1" : "";
+    if (isIntersecting) playSample(target);
+    else target.pause();
+  }));
+  document.querySelectorAll("#s-captions video").forEach((clip) => watcher.observe(clip));
+  paintLooks();
+}
+
+function playSample(clip) {
+  if (clip.dataset.want && clip.getAttribute("src") !== clip.dataset.want) {
+    // With reduced motion the sample rests on a frame that shows the style.
+    clip.src = clip.dataset.want;
+    if (calm.matches) clip.currentTime = 1.75;
+  }
+  if (!calm.matches) clip.play().catch(() => {});
+}
+
+function paintLooks() {
+  if (!state.looks.length) return;
+  const long = state.captionTarget === "long";
+  const chosen = state.captions[state.captionTarget];
+  document.querySelectorAll("#captionLooks .look").forEach((card) => {
+    const input = card.querySelector("input");
+    input.checked = input.value === chosen;
+    card.querySelector("video").dataset.want = captionSample(input.value, "card");
+  });
+  document.getElementById("captionFull").dataset.want = captionSample(chosen, long ? "long" : "shorts");
+  document.getElementById("captionNote").textContent = `${chosen}, as it sits in the ${long ? "long-form" : "Shorts"} frame`;
+  document.querySelectorAll("#s-captions video").forEach((clip) => { if (clip.dataset.seen) playSample(clip); });
+}
+
+function paintSwatches() {
+  const color = document.getElementById("captionColor").value.toLowerCase();
+  document.querySelectorAll("#swatches button").forEach((swatch) => {
+    swatch.classList.toggle("active", swatch.dataset.color === color);
+    swatch.setAttribute("aria-pressed", swatch.dataset.color === color);
+  });
+}
+
+function bindCaptions() {
+  const color = document.getElementById("captionColor");
+  const root = document.getElementById("swatches");
+  root.innerHTML = SWATCHES.map(([hex, name]) =>
+    `<button type="button" data-color="${hex}" style="--c:${hex}" aria-label="${name}" title="${name}"></button>`).join("");
+  root.addEventListener("click", (event) => {
+    const hex = event.target.dataset.color;
+    if (!hex) return;
+    color.value = hex;
+    paintSwatches();
+    paintLooks();
+  });
+  color.addEventListener("input", paintSwatches);
+  color.addEventListener("change", paintLooks);
+  document.getElementById("captionLanguage").addEventListener("change", paintLooks);
+  document.getElementById("captionTarget").addEventListener("click", (event) => {
+    if (event.target.dataset.target) setCaptionTarget(event.target.dataset.target);
+  });
+  paintSwatches();
+}
+
+function syncCaptionLanguages() {
+  const select = document.getElementById("captionLanguage");
+  const before = select.value;
+  const codes = Object.keys(state.selected);
+  select.innerHTML = codes.map((code) => `<option value="${escapeHtml(code)}">${escapeHtml(languageName(code))}</option>`).join("");
+  if (codes.includes(before)) select.value = before;
+  if (select.value !== before) paintLooks();
+}
+
+function bindNav() {
+  const links = [...document.querySelectorAll("#sectionNav a")];
+  const sections = links.map((link) => document.querySelector(link.getAttribute("href")));
+  const mark = () => {
+    const atEnd = innerHeight + scrollY >= document.documentElement.scrollHeight - 4;
+    const passed = sections.filter((section) => section.getBoundingClientRect().top < innerHeight * 0.35);
+    const current = atEnd ? sections.at(-1) : passed.at(-1) || sections[0];
+    links.forEach((link, index) => {
+      link.classList.toggle("active", sections[index] === current);
+      if (sections[index] === current) link.setAttribute("aria-current", "true");
+      else link.removeAttribute("aria-current");
+    });
+  };
+  addEventListener("scroll", mark, { passive: true });
+  mark();
 }
 
 function readOptions() {
   const languages = Object.keys(state.selected);
   if (!languages.length) {
-    alert("Pick at least one language.");
+    notify("Pick at least one language.");
     return null;
   }
   const voices = {};
@@ -401,7 +612,8 @@ function readOptions() {
     languages,
     voices,
     style: document.getElementById("style").value,
-    caption_style: document.getElementById("caption").value,
+    caption_style: state.captions.long,
+    caption_style_shorts: state.captions.shorts,
     remove_vocals: document.getElementById("removeVocals").checked,
     duck_ambient: document.getElementById("duck").checked,
     enable_vision: document.getElementById("vision").checked,
@@ -433,7 +645,7 @@ function applyOptions(options) {
     transitionSfx: "transition_sfx", reviewScript: "review_script", draft: "draft", thumbnails: "make_thumbnails",
   };
   const values = {
-    style: "style", caption: "caption_style", reframe: "reframe", fps: "fps", captionColor: "caption_color",
+    style: "style", reframe: "reframe", fps: "fps", captionColor: "caption_color",
     sourceRights: "source_rights",
   };
   Object.entries(checks).forEach(([id, key]) => { document.getElementById(id).checked = Boolean(options[key]); });
@@ -441,6 +653,10 @@ function applyOptions(options) {
   document.getElementById("voiceSpeed").value = options.voice_speed ?? 1;
   document.getElementById("voiceSpeedLabel").textContent = speedText(options.voice_speed ?? 1);
   document.getElementById("captionColor").value = (options.caption_color || "#ffd700").toLowerCase();
+  state.captions = {
+    long: options.caption_style || "Documentary Clean",
+    shorts: options.caption_style_shorts || "Bold Word-Highlight Karaoke",
+  };
   const format = document.querySelector(`input[name=format][value="${options.output_format}"]`);
   if (format) format.checked = true;
   const brief = options.brief || {};
@@ -450,6 +666,9 @@ function applyOptions(options) {
   state.selected = Object.fromEntries((options.languages || []).map((code) => [code, true]));
   state.voices = { ...state.voices, ...(options.voices || {}) };
   renderLanguages(state.catalog);
+  syncFormat();
+  paintSwatches();
+  paintLooks();
 }
 
 function bindPresets() {
@@ -462,7 +681,7 @@ function bindPresets() {
   document.getElementById("presetSave").addEventListener("click", async () => {
     const options = readOptions();
     if (!options) return;
-    const name = (prompt("Name this channel preset", select.value) || "").trim();
+    const name = await ask("Name this channel preset", { value: select.value, ok: "Save" });
     if (!name) return;
     await act(async () => {
       await api("/api/presets", { method: "PUT", json: { name, options } });
@@ -470,7 +689,7 @@ function bindPresets() {
     });
   });
   document.getElementById("presetDelete").addEventListener("click", async () => {
-    if (!select.value || !confirm(`Delete the preset "${select.value}"?`)) return;
+    if (!select.value || !(await ask(`Delete the preset "${select.value}"?`, { ok: "Delete" }))) return;
     await act(async () => {
       await api(`/api/presets/${encodeURIComponent(select.value)}`, { method: "DELETE" });
       await loadPresets();
@@ -491,7 +710,7 @@ async function act(work) {
   try {
     return await work();
   } catch (err) {
-    alert(err.message);
+    notify(err.message);
     return undefined;
   }
 }
@@ -500,7 +719,7 @@ async function onSubmit(event) {
   event.preventDefault();
   const videos = [...document.getElementById("video").files];
   if (!videos.length) {
-    alert("Choose at least one source video.");
+    notify("Choose at least one source video.");
     return;
   }
   const options = readOptions();
@@ -531,7 +750,7 @@ async function onSubmit(event) {
   btn.disabled = false;
   btn.textContent = label;
   await refreshHistory();
-  if (failed.length) alert(failed.join("\n"));
+  if (failed.length) notify(failed.join("\n"));
 }
 
 async function refreshHistory() {
@@ -556,7 +775,7 @@ function renderActions(job) {
   if (root.dataset.signature === signature) return;
   root.dataset.signature = signature;
   root.innerHTML = actions
-    .map(([name, text]) => `<button type="button" class="${name === "approve" || name === "retry" ? "" : "ghost"}" data-action="${name}">${text}</button>`).join("");
+    .map(([name, text]) => `<button type="button" class="${name === "approve" || name === "retry" ? "" : name === "delete" ? "ghost danger" : "ghost"}" data-action="${name}">${text}</button>`).join("");
   root.querySelectorAll("button").forEach((button) => {
     button.addEventListener("click", () => act(() => jobAction(job.id, button.dataset.action)));
   });
@@ -565,7 +784,7 @@ function renderActions(job) {
 async function jobAction(jobId, action) {
   if (action === "edit") return openEditor(jobId);
   if (action === "delete") {
-    if (!confirm("Delete this job, its uploaded source copy and its working files? Exported videos stay in the export folder.")) return;
+    if (!(await ask("Delete this job, its uploaded source copy and its working files? Exported videos stay in the export folder.", { ok: "Delete" }))) return;
     await api(`/api/jobs/${jobId}`, { method: "DELETE" });
     clearOutputs();
     document.getElementById("jobLive").hidden = true;
@@ -573,7 +792,7 @@ async function jobAction(jobId, action) {
     return refreshHistory();
   }
   if (action === "approve" && state.editorJob === jobId) await saveEditor();
-  if (action === "rewrite" && !confirm("Replace the current script with a new one?")) return;
+  if (action === "rewrite" && !(await ask("Replace the current script with a new one?", { ok: "Replace" }))) return;
   const paths = { cancel: "cancel", approve: "approve", retry: "retry", rewrite: "retry?new_script=true" };
   await api(`/api/jobs/${jobId}/${paths[action]}`, { method: "POST" });
   if (action !== "cancel") {
@@ -584,8 +803,9 @@ async function jobAction(jobId, action) {
 
 function closeEditor() {
   state.editorJob = null;
+  state.editorDirty = false;
   const root = document.getElementById("scriptEditor");
-  root.hidden = true;
+  if (root.open) root.close();
   root.innerHTML = "";
 }
 
@@ -595,7 +815,8 @@ async function openEditor(jobId) {
   if (!entries.length) throw new Error("There is no script yet.");
   state.editorJob = jobId;
   const root = document.getElementById("scriptEditor");
-  root.hidden = false;
+  state.editorDirty = false;
+  if (!root.open) root.showModal();
   root.innerHTML = entries.map(([code, script]) => {
     const lang = state.catalog.languages.find((item) => item.code === code || item.iso === code);
     const hooks = (script.hook_options || []).map((hook) =>
@@ -615,12 +836,15 @@ async function openEditor(jobId) {
         <label>Description <textarea rows="3" dir="auto" data-field="description">${escapeHtml(script.description)}</textarea></label>
         <label>Tags, separated by commas <input type="text" dir="auto" data-field="tags" value="${escapeHtml(script.tags.join(", "))}" /></label>
       </article>`;
-  }).join("") + `<label class="speed">Voice speed <output>${speedText(speed)}</output><input type="range" data-field="speed" min="0.75" max="1.5" step="0.05" value="${speed}" /></label><div class="job-actions"><button type="button" class="ghost" data-editor="save">Save script</button><button type="button" data-editor="render">Save and render</button><button type="button" class="ghost" data-editor="close">Close</button></div>`;
+  }).join("") + `<label class="speed">Voice speed <output>${speedText(speed)}</output><input type="range" data-field="speed" min="0.75" max="1.5" step="0.05" value="${speed}" /></label><div class="job-actions editor-actions"><button type="button" data-editor="render">Save and render</button><button type="button" class="ghost" data-editor="save">Save script</button><button type="button" class="ghost" data-editor="close">Close</button></div>`;
   bindSpeed(root.querySelector('[data-field="speed"]'), root.querySelector(".speed output"));
   root.querySelectorAll(".hook-option").forEach((button) => {
     button.addEventListener("click", () => {
       const box = button.closest("article").querySelector('textarea[data-role="hook"]');
-      if (box) box.value = button.textContent;
+      if (box) {
+        box.value = button.textContent;
+        state.editorDirty = true;
+      }
     });
   });
   root.querySelector('[data-editor="save"]').addEventListener("click", () => act(async () => {
@@ -634,7 +858,12 @@ async function openEditor(jobId) {
     clearOutputs();
     watchJob(jobId);
   }));
-  root.querySelector('[data-editor="close"]').addEventListener("click", closeEditor);
+  root.querySelector('[data-editor="close"]').addEventListener("click", leaveEditor);
+}
+
+async function leaveEditor() {
+  if (state.editorDirty && !(await ask("Close without saving your changes?", { ok: "Close" }))) return;
+  closeEditor();
 }
 
 async function saveEditor() {
@@ -699,19 +928,21 @@ function formatElapsed(seconds) {
 }
 
 function paintJob(job) {
+  document.getElementById("jobName").textContent = job.source_name || "Video";
   const pct = Math.round((job.progress || 0) * 100);
-  document.getElementById("meterFill").style.width = `${pct}%`;
+  document.getElementById("meterFill").style.transform = `scaleX(${pct / 100})`;
+  document.getElementById("meter").setAttribute("aria-valuenow", pct);
   document.getElementById("progressPct").textContent = `${pct}%`;
-  document.getElementById("stageLabel").textContent = `${job.status} · ${job.stage}`;
+  const status = document.getElementById("stageLabel");
+  status.textContent = STATUS[job.status] || job.status;
+  status.className = `status ${job.status}`;
   document.getElementById("jobMessage").textContent = job.message || "";
   renderActions(job);
   renderNotes(job);
   const engineHit = [...(job.logs || [])].reverse().find((line) => /engine=/.test(line));
   document.getElementById("engineBadge").textContent = engineHit
     ? engineHit.split("engine=")[1].split(" ")[0]
-    : job.status === "completed"
-      ? "Export ready"
-      : "Engine pending";
+    : "not used yet";
   if (!state.jobStartedAt) state.jobStartedAt = (job.created_at || Date.now() / 1000) * 1000;
   const tick = () => {
     const end = !ACTIVE.includes(job.status) ? (job.updated_at || Date.now() / 1000) * 1000 : Date.now();
@@ -736,6 +967,11 @@ function paintJob(job) {
   });
 }
 
+function languageName(code) {
+  const lang = state.catalog.languages.find((item) => item.code === code || item.iso === code);
+  return lang?.label || code;
+}
+
 function exportFolder(item) {
   const file = item.long || item.shorts || item.metadata || "";
   return file.replace(/[/\\][^/\\]+$/, "") || file;
@@ -755,10 +991,11 @@ function paintOutputs(job) {
     const tags = escapeHtml((item.tags || []).join(", "));
     return `
       <article class="export-card">
-        <h3>${lang.toUpperCase()} · ${escapeHtml(item.title || "Untitled")}</h3>
+        <h3>${escapeHtml(item.title || "Untitled")}</h3>
         ${long}${shorts}
         ${thumbs ? `<div class="thumbs">${thumbs}</div>` : ""}
-        <p class="meta">${escapeHtml(item.description || "")}</p>
+        <p class="meta">${escapeHtml(languageName(lang))}</p>
+        <p class="meta" dir="auto">${escapeHtml(item.description || "")}</p>
         <p class="meta">Tags: ${tags}</p>
         <p class="path">${escapeHtml(exportFolder(item))}</p>
       </article>

@@ -19,7 +19,7 @@ This Phase 1 MVP is built for:
 1. Upload a local source video.
 2. Transcribe speech, detect scene cuts, and optionally strip original narration with Demucs while keeping ambience.
 3. Describe keyframes and write the script with Ollama `qwen3.5:4b` (Apache 2.0). The script is planned in English, then retold in each other language. Read non-English scripts before publishing, because a model this small makes mistakes in them.
-4. Speak the script with **all 54 Kokoro-82M voices** or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown marks 🔥 Ultra-Realistic and ⭐ Top Pick voices first, and **Preview** auditions the selected voice.
+4. Speak the script with **all 54 Kokoro-82M voices** or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown lists the ultra-realistic voices and top picks first, and **Preview** auditions the selected voice.
 5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, per-shot 9:16 framing, ducked ambience, and ASS captions timed to the recorded voice.
 6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, `script.txt`, and three `thumbnail_*.jpg` concepts.
 
@@ -30,6 +30,7 @@ This Phase 1 MVP is built for:
 - **Edit later:** change a line in a finished job and render again. Only the changed line is recorded.
 - **Cancel and continue:** a cancelled or failed job continues from its last finished step.
 - **Presets:** save the options, voices, channel notes, banned phrases, and example scripts of each channel.
+- **Captions:** nine styles, chosen separately for Shorts and long-form. The page plays a sample of each one, drawn by the same renderer as the export, in your language and highlight color. The display fonts (Impact, Arial Black, Segoe UI Black, Bahnschrift, Georgia) come with Windows; other scripts such as Urdu and Hindi use the bundled Noto fonts.
 - **Voice speed:** 0.75x to 1.5x, for the export and for Preview. A new script gets more words for a faster voice so it still fills the video. You can also change the speed of a finished job under *Edit script*; that keeps the text, so the video gets shorter or longer.
 - **Draft:** a 30 fps render for checking the cut.
 - **Delete job:** removes the job, its uploaded copy, and working files. Exported videos stay.

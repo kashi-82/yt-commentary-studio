@@ -10,18 +10,17 @@ def test_index_serves_studio_ui() -> None:
     response = client.get("/")
     assert response.status_code == 200
     assert "YT Commentary Studio" in response.text
-    assert "Render commentary export" in response.text
-    assert "Top Realistic Only" in response.text
-    assert "🔥 Ultra-Realistic · ⭐ Top Pick" in response.text
+    assert "Render video" in response.text
+    assert 'id="topOnly"' in response.text
+    assert "captionLooks" in response.text and "studio.css?v=" in response.text
     assert 'id="voiceSearch"' in response.text
     assert 'id="previewAudio"' in response.text
     assert 'id="updateBtn"' in response.text
-    assert "Check / Update" in response.text
+    assert "Check for updates" in response.text
     assert 'data-gender="male"' in response.text
     assert 'data-gender="female"' in response.text
-    assert "Script &amp; EDL" in response.text
-    assert "Voice &amp; Master" in response.text
-    assert "Edit &amp; Export" in response.text
+    for stage in ("analysis", "commentary", "voice", "render"):
+        assert f'data-stage="{stage}"' in response.text
 
 
 def test_health_and_catalog() -> None:
@@ -122,3 +121,14 @@ def test_update_status_reports_branch_and_commit() -> None:
     assert status["branch"] == health["revision"]["branch"]
     assert "behind" in status
     assert "update_available" in status
+
+
+def test_caption_preview_is_a_video_for_each_shape() -> None:
+    names = [item["name"] for item in client.get("/api/caption-styles").json()["styles"]]
+    assert len(names) >= 9
+    for shape in ("shorts", "long", "card"):
+        response = client.get("/api/caption-preview", params={"style": names[-1], "shape": shape, "language": "ur-PK"})
+        assert response.status_code == 200
+        assert response.content[4:8] == b"ftyp"
+    assert client.get("/api/caption-preview", params={"style": "Nope"}).status_code == 422
+    assert client.get("/api/caption-preview", params={"style": names[0], "color": "red"}).status_code == 422

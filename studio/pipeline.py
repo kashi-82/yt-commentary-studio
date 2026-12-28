@@ -38,7 +38,7 @@ ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
 SCRIPT_VERSION = 1
-RENDER_VERSION = 1
+RENDER_VERSION = 2
 
 
 class ReviewNeeded(Exception):
@@ -310,6 +310,7 @@ def _produce(
             music_path=music,
             output_format=options.output_format,
             caption_style=options.caption_style,
+            caption_style_shorts=options.caption_style_shorts,
             duck_ambient=options.duck_ambient,
             source_duration=analysis.duration,
             fps=30 if options.draft else options.fps,

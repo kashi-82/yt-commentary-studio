@@ -8,18 +8,21 @@ import shutil
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from studio import __version__
+from studio.caption_preview import caption_preview
+from studio.captions import LOOKS
 from studio.config import settings
 from studio.hardware import system_report
 from studio.cache import cache_size, clear_cache
 from studio.jobs import JobStateError, store
 from studio.presets import delete_preset, list_presets, save_preset
-from studio.schemas import ChannelPreset, JobOptions, PreviewRequest, ScriptEdit
+from studio.schemas import CaptionStyle, ChannelPreset, JobOptions, PreviewRequest, ScriptEdit
 from studio.script_lint import lint_lines
 from studio.voices import catalog, language_info, resolve_language, search_catalog, voices_payload
 from studio.tts.router import TTSRouter
@@ -34,7 +37,11 @@ app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> HTMLResponse:
-    return HTMLResponse((STATIC / "index.html").read_text(encoding="utf-8"))
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in ("css/studio.css", "js/studio.js"):
+        # The file time in the address stops the browser from keeping an old version after an update.
+        page = page.replace(f"/static/{name}", f"/static/{name}?v={int((STATIC / name).stat().st_mtime)}")
+    return HTMLResponse(page)
 
 
 @app.get("/api/health")
@@ -101,6 +108,25 @@ def get_voices(
 @app.post("/api/catalog/refresh")
 def refresh_catalog() -> dict:
     return catalog(refresh=True)
+
+
+@app.get("/api/caption-styles")
+def caption_styles() -> dict:
+    return {"styles": [{"name": look.name, "blurb": look.blurb} for look in LOOKS.values()]}
+
+
+@app.get("/api/caption-preview")
+def caption_sample(
+    style: CaptionStyle,
+    color: Annotated[str, Query(pattern=r"^#[0-9A-Fa-f]{6}$")] = "#FFD700",
+    language: str = "en-US",
+    shape: Literal["shorts", "long", "card"] = "card",
+) -> FileResponse:
+    try:
+        path = caption_preview(style, color=color, language=language, shape=shape)
+    except Exception as exc:
+        raise HTTPException(503, f"Caption preview failed: {exc}") from exc
+    return FileResponse(path, media_type="video/mp4")
 
 
 @app.post("/api/preview")

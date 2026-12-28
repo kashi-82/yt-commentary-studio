@@ -63,6 +63,7 @@ def render_language_outputs(
     transition_sfx: bool = True,
     reframe: str = "smart",
     caption_color: str = "#FFD700",
+    caption_style_shorts: str = "Bold Word-Highlight Karaoke",
     draft: bool = False,
     source_rights: str = "",
 ) -> dict[str, str]:
@@ -151,7 +152,6 @@ def render_language_outputs(
             style=caption_style,
             width=lw,
             height=lh,
-            karaoke="Karaoke" in caption_style,
             highlight_color=caption_color,
         )
         long_path = export_dir / "long_16x9.mp4"
@@ -180,10 +180,9 @@ def render_language_outputs(
             words=words,
             cues=cues,
             language=package.language,
-            style="Bold Word-Highlight Karaoke",
+            style=caption_style_shorts,
             width=sw,
             height=sh,
-            karaoke=True,
             highlight_color=caption_color,
         )
         crop_script = None
