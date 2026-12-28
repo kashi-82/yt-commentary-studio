@@ -121,6 +121,7 @@ def preview_voice(payload: PreviewRequest) -> FileResponse:
             dest,
             language=language,
             voice_id=voice_id,
+            speed=payload.speed,
             allow_fallback=False,
         )
     except Exception as exc:
@@ -328,7 +329,10 @@ def job_scripts(job_id: str) -> dict:
     with _job_errors():
         packages = store.scripts(job_id)
     job = store.get(job_id)
-    return {"scripts": {language: _script_view(package, job) for language, package in packages.items()}}
+    return {
+        "voice_speed": job.options.voice_speed,
+        "scripts": {language: _script_view(package, job) for language, package in packages.items()},
+    }
 
 
 @app.put("/api/jobs/{job_id}/scripts/{language}")

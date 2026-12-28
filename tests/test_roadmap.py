@@ -219,7 +219,8 @@ def test_queue_cancel_retry_edit_and_delete(studio_dirs: Path, monkeypatch) -> N
     cue = EditCue(role="hook", start=0, end=1, source_start=0, source_end=1, narration="old line")
     save_script(first, ScriptPackage(language="en", style="Explainer", hook="", script="", title="T", description="", cues=[cue]), key="k")
     time.sleep(0.05)
-    edited = store.edit_script(first, "en", ScriptEdit(title="New", lines=["a better  line"]))
+    edited = store.edit_script(first, "en", ScriptEdit(title="New", lines=["a better  line"], voice_speed=1.2))
+    assert store.get(first).options.voice_speed == 1.2
     assert edited.hook == "a better line" and load_script(first, "en").title == "New"
     with pytest.raises(JobStateError):
         store.edit_script(first, "en", ScriptEdit(lines=["one", "two"]))
@@ -313,3 +314,34 @@ def test_urdu_highlight_runs_are_in_visual_order(tmp_path: Path) -> None:
     write_ass(dest, words=spoken("ایک دو تین"), cues=[], language="ur-PK", style="x", width=1080, height=1920, karaoke=True)
     first = [line for line in dest.read_text(encoding="utf-8").splitlines() if line.startswith("Dialogue")][0]
     assert first.index("دو تین") < first.index("ایک")
+
+
+def test_voice_speed_reaches_the_engine_and_the_line_cache(tmp_path: Path, monkeypatch) -> None:
+    import soundfile as sf
+
+    from studio.commentary import target_word_count
+    from studio.tts.base import SynthesisResult
+    from studio.tts.router import TTSRouter
+    from studio.voiceover import record_lines
+
+    speeds: list[float] = []
+
+    def synthesize(self, text, dest, *, speed=1.0, **kwargs):
+        speeds.append(speed)
+        sf.write(str(dest), np.full(int(24000 / speed), 0.2, dtype=np.float32), 24000)
+        return SynthesisResult(wav_path=dest, duration=1 / speed, words=[], engine="edge", voice="v", sample_rate=24000)
+
+    monkeypatch.setattr(TTSRouter, "synthesize", synthesize)
+
+    def record(speed: float) -> float:
+        cue = EditCue(start=0, end=1, source_start=0, source_end=1, narration="one line")
+        return record_lines(TTSRouter(), [cue], tmp_path / "v.wav", language="ur-PK", voice_id="edge:ur-PK-AsadNeural",
+                            allow_fallback=False, speed=speed).duration
+
+    normal, fast = record(1.0), record(1.25)
+    assert fast == pytest.approx(normal / 1.25, abs=0.03)
+    record(1.25)
+    assert speeds == [1.0, 1.25]
+    assert target_word_count(60, "en", 1.25) == pytest.approx(target_word_count(60, "en") * 1.25, abs=1)
+    with pytest.raises(ValueError):
+        JobOptions(voice_speed=3)

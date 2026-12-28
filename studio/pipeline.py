@@ -198,6 +198,8 @@ def _script(
         options.style,
         options.brief.model_dump(),
         settings.ollama_script_model,
+        # Left out at normal speed, so scripts written before this option are still reused.
+        *([] if options.voice_speed == 1.0 else [options.voice_speed]),
     )
     saved = load_script(run.job.id, language)
     if saved and _script_key(run.job.id, language) in {key, "edited"}:
@@ -228,7 +230,13 @@ def _script(
 
 def _write(run: _Run, analysis: AnalysisResult, language: str, options: JobOptions) -> ScriptPackage:
     return build_commentary(
-        analysis, language=language, style=options.style, enable_vision=False, brief=options.brief, log=run.log
+        analysis,
+        language=language,
+        style=options.style,
+        enable_vision=False,
+        brief=options.brief,
+        speed=options.voice_speed,
+        log=run.log,
     )
 
 
@@ -267,6 +275,7 @@ def _produce(
             language=language,
             voice_id=voice_id,
             allow_fallback=options.allow_fallback_tts,
+            speed=options.voice_speed,
             log=run.log,
         )
         run.log(f"{language} voice engine={synth.engine} voice={synth.voice} duration={synth.duration:.2f}s")

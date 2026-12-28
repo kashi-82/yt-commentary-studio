@@ -335,7 +335,7 @@ async function previewVoice(language, button) {
     const response = await fetch("/api/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ language, voice_id: voiceId }),
+      body: JSON.stringify({ language, voice_id: voiceId, speed: Number(document.getElementById("voiceSpeed").value) }),
     });
     if (!response.ok) {
       const err = await response.json().catch(() => ({ detail: "Preview failed" }));
@@ -354,7 +354,16 @@ async function previewVoice(language, button) {
   }
 }
 
+function speedText(value) {
+  return `${Number(value).toFixed(2)}x`;
+}
+
+function bindSpeed(input, label) {
+  input.addEventListener("input", () => { label.textContent = speedText(input.value); });
+}
+
 function bindForm() {
+  bindSpeed(document.getElementById("voiceSpeed"), document.getElementById("voiceSpeedLabel"));
   const video = document.getElementById("video");
   const drop = document.getElementById("dropZone");
   video.addEventListener("change", () => {
@@ -403,6 +412,7 @@ function readOptions() {
     fps: Number(document.getElementById("fps").value),
     draft: document.getElementById("draft").checked,
     make_thumbnails: document.getElementById("thumbnails").checked,
+    voice_speed: Number(document.getElementById("voiceSpeed").value),
     caption_color: document.getElementById("captionColor").value,
     source_rights: document.getElementById("sourceRights").value.trim(),
     brief: {
@@ -428,6 +438,8 @@ function applyOptions(options) {
   };
   Object.entries(checks).forEach(([id, key]) => { document.getElementById(id).checked = Boolean(options[key]); });
   Object.entries(values).forEach(([id, key]) => { document.getElementById(id).value = options[key] ?? ""; });
+  document.getElementById("voiceSpeed").value = options.voice_speed ?? 1;
+  document.getElementById("voiceSpeedLabel").textContent = speedText(options.voice_speed ?? 1);
   document.getElementById("captionColor").value = (options.caption_color || "#ffd700").toLowerCase();
   const format = document.querySelector(`input[name=format][value="${options.output_format}"]`);
   if (format) format.checked = true;
@@ -578,7 +590,7 @@ function closeEditor() {
 }
 
 async function openEditor(jobId) {
-  const { scripts } = await api(`/api/jobs/${jobId}/scripts`);
+  const { scripts, voice_speed: speed } = await api(`/api/jobs/${jobId}/scripts`);
   const entries = Object.entries(scripts);
   if (!entries.length) throw new Error("There is no script yet.");
   state.editorJob = jobId;
@@ -603,7 +615,8 @@ async function openEditor(jobId) {
         <label>Description <textarea rows="3" dir="auto" data-field="description">${escapeHtml(script.description)}</textarea></label>
         <label>Tags, separated by commas <input type="text" dir="auto" data-field="tags" value="${escapeHtml(script.tags.join(", "))}" /></label>
       </article>`;
-  }).join("") + `<div class="job-actions"><button type="button" class="ghost" data-editor="save">Save script</button><button type="button" data-editor="render">Save and render</button><button type="button" class="ghost" data-editor="close">Close</button></div>`;
+  }).join("") + `<label class="speed">Voice speed <output>${speedText(speed)}</output><input type="range" data-field="speed" min="0.75" max="1.5" step="0.05" value="${speed}" /></label><div class="job-actions"><button type="button" class="ghost" data-editor="save">Save script</button><button type="button" data-editor="render">Save and render</button><button type="button" class="ghost" data-editor="close">Close</button></div>`;
+  bindSpeed(root.querySelector('[data-field="speed"]'), root.querySelector(".speed output"));
   root.querySelectorAll(".hook-option").forEach((button) => {
     button.addEventListener("click", () => {
       const box = button.closest("article").querySelector('textarea[data-role="hook"]');
@@ -633,6 +646,7 @@ async function saveEditor() {
         title: field("title"),
         description: field("description"),
         tags: splitClean(field("tags"), ","),
+        voice_speed: Number(document.querySelector('#scriptEditor [data-field="speed"]').value),
         lines: [...article.querySelectorAll("textarea[data-role]")].map((box) => box.value),
       },
     });

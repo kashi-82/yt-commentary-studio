@@ -30,6 +30,7 @@ This Phase 1 MVP is built for:
 - **Edit later:** change a line in a finished job and render again. Only the changed line is recorded.
 - **Cancel and continue:** a cancelled or failed job continues from its last finished step.
 - **Presets:** save the options, voices, channel notes, banned phrases, and example scripts of each channel.
+- **Voice speed:** 0.75x to 1.5x, for the export and for Preview. A new script gets more words for a faster voice so it still fills the video. You can also change the speed of a finished job under *Edit script*; that keeps the text, so the video gets shorter or longer.
 - **Draft:** a 30 fps render for checking the cut.
 - **Delete job:** removes the job, its uploaded copy, and working files. Exported videos stay.
 - **Warnings and times:** the job panel lists every fallback that was used and how long each stage took.

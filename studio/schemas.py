@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 
 OutputFormat = Literal["long", "shorts", "both"]
 CommentaryStyle = Literal["Documentary", "Storytelling", "Explainer", "High-Retention Hook"]
+# Beyond this range the voices start to slur or drag.
+VoiceSpeed = Annotated[float, Field(ge=0.75, le=1.5)]
 CaptionStyle = Literal["Documentary Clean", "Bold Word-Highlight Karaoke"]
 
 
@@ -92,12 +94,14 @@ class ScriptEdit(BaseModel):
     description: str | None = None
     tags: list[str] | None = None
     lines: list[str]
+    voice_speed: VoiceSpeed | None = None
 
 
 class PreviewRequest(BaseModel):
     language: str = "en-US"
     voice_id: str
     text: str | None = None
+    speed: VoiceSpeed = 1.0
 
 
 class JobOptions(BaseModel):
@@ -118,6 +122,7 @@ class JobOptions(BaseModel):
     fps: Literal[30, 60] = 60
     draft: bool = False
     make_thumbnails: bool = True
+    voice_speed: VoiceSpeed = 1.0
     caption_color: str = Field(default="#FFD700", pattern=r"^#[0-9A-Fa-f]{6}$")
     source_rights: str = ""
     brief: ScriptBrief = Field(default_factory=ScriptBrief)

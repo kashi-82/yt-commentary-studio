@@ -39,6 +39,7 @@ def record_lines(
     language: str,
     voice_id: str,
     allow_fallback: bool,
+    speed: float = 1.0,
     log: LogFn | None = None,
 ) -> SynthesisResult:
     """Write the full voice track and set every cue's start and end to its real position."""
@@ -53,7 +54,7 @@ def record_lines(
     with session:
         for index, cue in enumerate(cues):
             raise_if_cancelled()
-            audio, line_words, used, hit = _line(router, cue.narration, language, voice_id, allow_fallback)
+            audio, line_words, used, hit = _line(router, cue.narration, language, voice_id, allow_fallback, speed)
             reused += hit
             if index and (used[0] == "fallback") != any(name == "fallback" for name, _ in engines):
                 raise RuntimeError(
@@ -68,7 +69,7 @@ def record_lines(
                 words.append(
                     WordTiming(word=word.word, start=cursor + word.start, end=cursor + min(word.end, duration))
                 )
-            pause = 0.0 if index == len(cues) - 1 else PAUSE_AFTER.get(cue.role, 0.2)
+            pause = 0.0 if index == len(cues) - 1 else min(PAUSE_AFTER.get(cue.role, 0.2) / speed, 0.36)
             chunks.append(audio)
             chunks.append(np.zeros(int(pause * RATE), dtype=np.float32))
             cursor += duration + int(pause * RATE) / RATE
@@ -94,10 +95,11 @@ def record_lines(
 
 
 def _line(
-    router: TTSRouter, text: str, language: str, voice_id: str, allow_fallback: bool
+    router: TTSRouter, text: str, language: str, voice_id: str, allow_fallback: bool, speed: float
 ) -> tuple[np.ndarray, list[WordTiming], tuple[str, str], bool]:
     folder = settings.cache_dir / "voice"
-    key = hashlib.sha256(f"v1|{voice_id}|{language}|{text}".encode("utf-8")).hexdigest()[:24]
+    version = "v1" if speed == 1.0 else f"v1@{speed:.2f}"
+    key = hashlib.sha256(f"{version}|{voice_id}|{language}|{text}".encode("utf-8")).hexdigest()[:24]
     wav, meta = folder / f"{key}.wav", folder / f"{key}.json"
     if wav.exists() and meta.exists():
         try:
@@ -107,7 +109,7 @@ def _line(
         except Exception:
             pass
     folder.mkdir(parents=True, exist_ok=True)
-    result = _synthesize(router, text, wav, language, voice_id, allow_fallback)
+    result = _synthesize(router, text, wav, language, voice_id, allow_fallback, speed)
     audio, rate = sf.read(str(wav), dtype="float32", always_2d=True)
     audio, words = _trim(audio.mean(axis=1), rate, _script_words(text, result))
     if rate != RATE:
@@ -127,17 +129,21 @@ def _line(
 
 
 def _synthesize(
-    router: TTSRouter, text: str, wav: Path, language: str, voice_id: str, allow_fallback: bool
+    router: TTSRouter, text: str, wav: Path, language: str, voice_id: str, allow_fallback: bool, speed: float
 ) -> SynthesisResult:
     """Edge drops a request now and then, so try again before accepting a backup voice."""
     if voice_id.startswith("edge:"):
         for wait in (1.0, 3.0):
             raise_if_cancelled()
             try:
-                return router.synthesize(text, wav, language=language, voice_id=voice_id, allow_fallback=False)
+                return router.synthesize(
+                    text, wav, language=language, voice_id=voice_id, speed=speed, allow_fallback=False
+                )
             except Exception:
                 time.sleep(wait)
-    return router.synthesize(text, wav, language=language, voice_id=voice_id, allow_fallback=allow_fallback)
+    return router.synthesize(
+        text, wav, language=language, voice_id=voice_id, speed=speed, allow_fallback=allow_fallback
+    )
 
 
 def _script_words(text: str, result: SynthesisResult) -> list[WordTiming]:

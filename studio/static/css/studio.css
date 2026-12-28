@@ -226,6 +226,9 @@ button:disabled { opacity: 0.6; cursor: wait; }
 .stepper li.done { color: var(--good); border-color: var(--good); }
 .stepper li.done span { background: var(--good); color: #10200c; }
 @keyframes pulse { 50% { filter: brightness(1.08); } }
+.speed { grid-template-columns: 1fr auto; margin: 4px 0 12px; }
+.speed input { grid-column: 1 / -1; width: 100%; accent-color: var(--gold); }
+.speed output { color: var(--gold-2); font-weight: 700; }
 [hidden] { display: none !important; }
 .ghost { background: transparent; color: var(--gold-2); border: 1px solid var(--line); font-weight: 600; }
 .preset-row, .job-actions { display: flex; flex-wrap: wrap; gap: 8px; }

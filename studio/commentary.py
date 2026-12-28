@@ -33,6 +33,7 @@ def build_commentary(
     style: str,
     enable_vision: bool = True,
     brief: ScriptBrief | None = None,
+    speed: float = 1.0,
     log: LogFn | None = None,
 ) -> ScriptPackage:
     log = log or (lambda _msg: None)
@@ -41,10 +42,10 @@ def build_commentary(
         analysis.scenes = summarize_scenes(list(analysis.scenes), log=log)
 
     log(f"Writing {language} {style} script")
-    package = generate_script(analysis, language=language, style=style, brief=brief, log=log)
+    package = generate_script(analysis, language=language, style=style, brief=brief, speed=speed, log=log)
     if not package.cues:
         package.cues = build_fallback_cues(analysis, package)
-    coverage = script_coverage(package, analysis)
+    coverage = script_coverage(package, analysis, speed=speed)
     log(f"Commentary covers {coverage:.0%} of {analysis.duration:.1f}s source")
     return package
 
@@ -138,8 +139,9 @@ def spoken_units(text: str, language: str) -> int:
     return max(len(cleaned.split()), 1)
 
 
-def target_word_count(duration: float, language: str) -> int:
-    return max(int(round(max(duration, 1.0) * words_per_second(language))), 12)
+def target_word_count(duration: float, language: str, speed: float = 1.0) -> int:
+    """Words that fill the duration. A faster voice needs more of them."""
+    return max(int(round(max(duration, 1.0) * words_per_second(language) * speed)), 12)
 
 
 def timeline_coverage(cues: list[EditCue], source_duration: float) -> float:
@@ -159,9 +161,9 @@ def timeline_coverage(cues: list[EditCue], source_duration: float) -> float:
     return min(covered / source_duration, 1.0)
 
 
-def script_coverage(package: ScriptPackage, analysis: AnalysisResult) -> float:
+def script_coverage(package: ScriptPackage, analysis: AnalysisResult, *, speed: float = 1.0) -> float:
     source_duration = max(analysis.duration, 0.1)
-    spoken = spoken_units(package.script, package.language) / max(words_per_second(package.language), 0.1)
+    spoken = spoken_units(package.script, package.language) / max(words_per_second(package.language) * speed, 0.1)
     spoken_ratio = min(spoken / source_duration, 1.0)
     cue_ratio = timeline_coverage(package.cues, source_duration) if package.cues else 0.0
     last_end = max((cue.source_end for cue in package.cues), default=0.0)
@@ -231,6 +233,7 @@ def generate_script(
     language: str,
     style: str,
     brief: ScriptBrief | None = None,
+    speed: float = 1.0,
     log: LogFn | None = None,
 ) -> ScriptPackage:
     log = log or (lambda _msg: None)
@@ -241,7 +244,9 @@ def generate_script(
         model = settings.ollama_script_model
         try:
             with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
-                return write_story(analysis, language=language, style=style, brief=brief or ScriptBrief(), log=log)
+                return write_story(
+                    analysis, language=language, style=style, brief=brief or ScriptBrief(), speed=speed, log=log
+                )
         except JobCancelled:
             raise
         except Exception as exc:
@@ -576,6 +581,7 @@ def write_story(
     language: str,
     style: str,
     brief: ScriptBrief,
+    speed: float = 1.0,
     log: LogFn,
 ) -> ScriptPackage:
     """Outline first, then one call per 45-second window, then fix only the weak lines."""
@@ -626,6 +632,7 @@ ORIGINAL SPEECH:
                 first=index == 0,
                 last=index == len(chunks) - 1,
                 language=language,
+                speed=speed,
                 chapter=len(chunks) > 1,
             )
         )
@@ -652,10 +659,11 @@ def _write_window(
     first: bool,
     last: bool,
     language: str,
+    speed: float,
     chapter: bool,
 ) -> list[dict[str, Any]]:
     start, end = chunk[0].start, chunk[-1].end
-    target = target_word_count(end - start, language)
+    target = target_word_count(end - start, language, speed)
     # The hook is spoken too, so the first window gets fewer words.
     if first:
         target = max(target - spoken_units(hook, language), 10)

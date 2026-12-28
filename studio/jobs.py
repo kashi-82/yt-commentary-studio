@@ -121,6 +121,9 @@ class JobStore:
                     setattr(package, field, value)
             package = retime_package(package)
             save_script(job_id, package, key="edited")
+            if edit.voice_speed is not None:
+                options = job.options.model_copy(update={"voice_speed": edit.voice_speed})
+                self._update(job_id, options=options)
             return package
 
     def delete(self, job_id: str) -> None:
