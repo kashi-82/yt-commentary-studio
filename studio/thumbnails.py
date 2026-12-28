@@ -201,6 +201,22 @@ def _slant_mask(size: tuple[int, int], points: list[tuple[int, int]]) -> Image.I
     return mask.resize(size, Image.LANCZOS)
 
 
+def _alike(one: Image.Image, two: Image.Image) -> bool:
+    small = [np.asarray(im.convert("L").resize((24, 24)), dtype=np.float32) for im in (one, two)]
+    return float(np.abs(small[0] - small[1]).mean()) < 22
+
+
+def _closer(frame: Image.Image, part: float = 0.62) -> Image.Image:
+    """A tight crop around the busiest spot, for clips where every frame looks the same."""
+    size = (round(frame.width * part), round(frame.height * part))
+    detail = _detail(frame.resize((frame.width // 8, frame.height // 8)))
+    columns, rows = detail.sum(axis=0), detail.sum(axis=1)
+    x = int((columns * np.arange(len(columns))).sum() / max(columns.sum(), 1)) * 8 - size[0] // 2
+    y = int((rows * np.arange(len(rows))).sum() / max(rows.sum(), 1)) * 8 - size[1] // 2
+    x, y = min(max(x, 0), frame.width - size[0]), min(max(y, 0), frame.height - size[1])
+    return frame.crop((x, y, x + size[0], y + size[1]))
+
+
 class _Designer:
     def __init__(self, shape: str, language: str, color: str, rtl: bool, work: Path) -> None:
         self.size = SIZES[shape]
@@ -284,6 +300,17 @@ class _Designer:
         canvas.paste(block, at, block)
         return canvas
 
+    def poster(self, frame: Image.Image, text: str) -> Image.Image:
+        """A close-up with a coloured frame and the words along the bottom."""
+        width, height = self.size
+        canvas = _fill(frame, self.size).convert("RGBA")
+        _shade(canvas, "bottom", 0.6)
+        tall, lift = (260, 48) if self.wide else (560, 300)
+        art = self._text(text, width - 160, tall, gap=6)
+        _place(canvas, art, (80, 0, width - 80, height - lift), align="center", gap=6)
+        ImageDraw.Draw(canvas).rectangle((0, 0, width - 1, height - 1), outline=self.color, width=14)
+        return canvas
+
     def versus(self, first: Image.Image, result: Image.Image, text: str) -> Image.Image:
         """The beginning against the result, with the words across the seam."""
         width, height = self.size
@@ -329,13 +356,14 @@ def make_thumbnails(
     made: list[str] = []
     try:
         result, middle, first = (_sharp_frame(source, span, work) for span in _spans(analysis))
+        second = texts[1 % len(texts)]
         for shape in ("long", "shorts"):
             if output_format not in {shape, "both"}:
                 continue
             design = _Designer(shape, package.language, color, rtl, work)
             pages = (
                 design.headline(result, texts[0]),
-                design.versus(first, result, texts[1 % len(texts)]),
+                design.poster(_closer(result), second) if _alike(first, result) else design.versus(first, result, second),
                 design.labels(middle, texts[2 % len(texts)]),
             )
             for index, page in enumerate(pages, start=1):

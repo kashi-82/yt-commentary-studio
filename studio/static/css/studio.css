@@ -204,7 +204,7 @@ label:has(:checked) .shape { border-color: var(--accent); }
 #elapsedTimer { margin-left: auto; color: var(--muted); }
 .meter { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; }
 .meter span { display: block; height: 100%; background: var(--accent); border-radius: 4px; transform-origin: left; transform: scaleX(0); transition: transform 0.35s ease; }
-.stepper { display: grid; grid-auto-flow: column; justify-content: space-between; gap: 4px; margin: 0; padding: 0; list-style: none; }
+.stepper { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 12px; margin: 0; padding: 0; list-style: none; }
 .stepper li { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .stepper li span { width: 20px; height: 20px; flex: none; border-radius: 50%; display: grid; place-items: center; font-size: 12px; background: var(--raised); }
 .stepper li.active { color: var(--ink); font-weight: 600; }

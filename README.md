@@ -18,7 +18,7 @@ This Phase 1 MVP is built for:
 
 1. Import a local video, or paste a link and the studio downloads it.
 2. Transcribe speech, detect scene cuts, and optionally strip original narration with Demucs while keeping ambience.
-3. Describe keyframes and write the script with Ollama `qwen3.5:4b` (Apache 2.0). The script is planned in English, then retold in each other language. Read non-English scripts before publishing, because a model this small makes mistakes in them.
+3. Describe keyframes and write the script with Ollama `qwen3.5:4b` (Apache 2.0). The script is planned in English, then `gemma4:12b-it-qat` (Apache 2.0, about 7 GB) retells and proofreads it in each other language and writes the thumbnail words. It runs partly on the CPU, so allow about two minutes per language for a short clip and longer for long videos. Read non-English scripts before publishing.
 4. Speak the script with **all 54 Kokoro-82M voices** or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown lists the ultra-realistic voices and top picks first, and **Preview** auditions the selected voice.
 5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, per-shot 9:16 framing, ducked ambience, and ASS captions timed to the recorded voice.
 6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, `script.txt`, and three designed thumbnails for each format: `thumbnail_long_*.jpg` (1280x720) and `thumbnail_shorts_*.jpg` (1080x1920). Change their words under *Edit script*; that does not render the video again.
@@ -97,7 +97,7 @@ pytest -q
 
 Linux/CI uses the same pipeline with CPU Whisper fallbacks and `libx264`.
 
-To use other Ollama models, set `YTCS_OLLAMA_VISION_MODEL` and `YTCS_OLLAMA_SCRIPT_MODEL`. Check their licenses first: `qwen2.5vl:3b`, the earlier default, does not allow commercial use.
+To use other Ollama models, set `YTCS_OLLAMA_VISION_MODEL`, `YTCS_OLLAMA_SCRIPT_MODEL` and `YTCS_OLLAMA_LANGUAGE_MODEL`. Check their licenses first: `qwen2.5vl:3b`, the earlier default, does not allow commercial use.
 
 ## Project layout
 

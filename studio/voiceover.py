@@ -131,9 +131,9 @@ def _line(
 def _synthesize(
     router: TTSRouter, text: str, wav: Path, language: str, voice_id: str, allow_fallback: bool, speed: float
 ) -> SynthesisResult:
-    """Edge drops a request now and then, so try again before accepting a backup voice."""
+    """Edge drops requests, sometimes several in a row, so keep trying before accepting a backup voice."""
     if voice_id.startswith("edge:"):
-        for wait in (1.0, 3.0):
+        for wait in (1.0, 2.0, 5.0, 10.0, 20.0):
             raise_if_cancelled()
             try:
                 return router.synthesize(

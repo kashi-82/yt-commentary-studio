@@ -12,7 +12,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Callable
 
-from studio import cache
+from studio import cache, llm
 from studio.align import align_words
 from studio.analysis import analyze_source
 from studio.commentary import (
@@ -38,8 +38,8 @@ from studio.vram import vram_manager
 ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
-SCRIPT_VERSION = 2
-RENDER_VERSION = 2
+SCRIPT_VERSION = 3
+RENDER_VERSION = 3
 THUMBNAIL_VERSION = 1
 
 
@@ -212,6 +212,7 @@ def _script(
         options.style,
         options.brief.model_dump(),
         settings.ollama_script_model,
+        llm.language_model(),
         # Left out at normal speed, so scripts written before this option are still reused.
         *([] if options.voice_speed == 1.0 else [options.voice_speed]),
     )
@@ -281,7 +282,9 @@ def _produce(
         return finished
 
     if iso_of(language) != "en":
-        run.log(f"{WARNING} read the {language} script before publishing; the local model makes mistakes outside English")
+        run.log(f"{WARNING} read the {language} script before publishing; local models can still make mistakes outside English")
+        if llm.language_model() != settings.ollama_language_model:
+            run.log(f"{WARNING} the strong language model is missing, so the {language} script is weak. Run: ollama pull {settings.ollama_language_model}")
     run.step("voice", base, f"Stage 3 — recording {language} voice")
     raw_wav = lang_dir / "voice_raw.wav"
     with run.timed("voice"):

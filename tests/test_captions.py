@@ -97,3 +97,20 @@ def test_single_word_style_shows_one_word_at_a_time(tmp_path: Path) -> None:
 def test_shorts_keep_their_own_caption_choice() -> None:
     old = JobOptions.model_validate({"caption_style": "Documentary Clean"})
     assert old.caption_style_shorts == "Bold Word-Highlight Karaoke"
+
+
+def test_urdu_phrases_stay_together_and_box_sits_under_the_words(tmp_path):
+    from studio.captions import group_words, write_ass
+    from studio.schemas import WordTiming
+
+    text = "اسپیڈ اسکوائر کی مدد سے وہ بالکل درست 45 ڈگری کا زاویہ بنتا ہے۔ پھر ہر کونا برابر کیا جاتا ہے۔"
+    words = [WordTiming(word=w, start=i * 0.35, end=i * 0.35 + 0.33) for i, w in enumerate(text.split())]
+    lines = [" ".join(w.word for w in words[a:b]) for a, b in group_words(words, limit=4, max_span=2.4, max_chars=28)]
+    assert lines[0] == "اسپیڈ اسکوائر کی مدد سے"
+    assert not any(line.split()[-1] == "45" or line.split()[0] in {"کا", "کی", "سے", "ہے۔"} for line in lines)
+    assert all(len(line.split()) > 1 and len(line) <= 28 for line in lines)
+
+    ass = write_ass(tmp_path / "c.ass", words=words, cues=[], language="ur-PK", style="Highlight Box", width=1080, height=1920)
+    events = [line for line in ass.read_text(encoding="utf-8").splitlines() if line.startswith("Dialogue")]
+    under = [e for e in events if e.startswith("Dialogue: 0")]
+    assert len(under) == len(events) - len(under) and all("\\3c" in e for e in under)

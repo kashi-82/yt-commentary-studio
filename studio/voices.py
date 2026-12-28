@@ -237,6 +237,12 @@ RECOMMENDED_KOKORO = {
     "if_sara",
 }
 
+# Voices that speak several languages, checked by transcribing them back. Ava reads Urdu as Arabic, so it is left out there.
+MULTILINGUAL_FOR = {
+    "ur-PK": ("Andrew", "Emma", "Brian", "William"),
+    "hi-IN": ("Andrew", "Ava", "Emma", "Brian"),
+}
+
 FONT_PREFS: dict[str, list[str]] = {
     "ur": ["Noto Nastaliq Urdu", "Noto Naskh Arabic", "Noto Sans Arabic"],
     "ar": ["Noto Naskh Arabic", "Noto Sans Arabic"],
@@ -520,6 +526,22 @@ def _build_catalog(edge_voices: list[dict[str, Any]]) -> dict[str, Any]:
             }
         )
 
+    extra = {item["voice"]: item for items in voices.values() for item in items if "Multilingual" in item["voice"]}
+    for locale, names in MULTILINGUAL_FOR.items():
+        for name in names:
+            source = next((v for short, v in extra.items() if short.endswith(f"-{name}MultilingualNeural")), None)
+            if source and locale in languages:
+                info = languages[locale]
+                voices[locale].append(
+                    {
+                        **source,
+                        "label": f"Edge {name} ({_gender_letter(source['gender'])}, natural multilingual)",
+                        "locale": locale,
+                        "country": info["country"],
+                        "language_name": info["language_name"],
+                    }
+                )
+
     kokoro_by_locale: dict[str, list[dict[str, Any]]] = {}
     for item in KOKORO_VOICES:
         locale = item["locale"]
@@ -543,6 +565,9 @@ def _build_catalog(edge_voices: list[dict[str, Any]]) -> dict[str, Any]:
         edge = [v for v in items if v["engine"] != "kokoro"]
         merged = [_decorate_voice(v) for v in (kokoro_by_locale.get(locale, []) + edge)]
         voices[locale] = _sort_voices(merged)
+        if locale in MULTILINGUAL_FOR:
+            # The first voice is the default, so native speakers lead. The multilingual ones are there to choose from.
+            voices[locale].sort(key=lambda voice: not voice["voice"].startswith(locale))
 
     ordered = sorted(
         languages.values(),

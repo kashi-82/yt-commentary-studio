@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_vision_model: str = "qwen3.5:4b"
     ollama_script_model: str = "qwen3.5:4b"
+    # Larger and slower, but far better outside English. Used for translation and thumbnail words.
+    ollama_language_model: str = "gemma4:12b-it-qat"
 
     vision_max_side: int = 768
 

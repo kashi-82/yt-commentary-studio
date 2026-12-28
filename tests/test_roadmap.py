@@ -306,7 +306,7 @@ def test_one_dropped_voice_line_never_becomes_a_tone(tmp_path: Path, monkeypatch
     cues = [EditCue(start=0, end=1, source_start=0, source_end=1, narration=t) for t in ("first line", "second line")]
     with pytest.raises(RuntimeError, match="line 2"):
         record_lines(TTSRouter(), cues, tmp_path / "v.wav", language="ur-PK", voice_id="edge:ur-PK-AsadNeural", allow_fallback=True)
-    assert calls.count("second line") == 3
+    assert calls.count("second line") == 6
 
 
 def test_urdu_highlight_runs_are_in_visual_order(tmp_path: Path) -> None:
@@ -402,3 +402,40 @@ def test_blocked_links_get_a_clear_reason():
 
     assert "another link" in explain("ERROR: Your IP address is blocked from accessing this post", "https://www.tiktok.com/@a/video/1")
     assert "Import the file" in explain("The extractor is attempting impersonation", "https://www.dailymotion.com/video/x")
+
+
+def test_translation_keeps_numbers_and_uses_the_language_model(monkeypatch):
+    from studio import commentary, llm
+    from studio.commentary import _digits, _numbers, localize_story
+    from studio.schemas import EditCue, ScriptPackage
+
+    assert _digits("a forty-five-degree cut and twenty screws") == "a 45-degree cut and 20 screws"
+    assert _numbers("۴۵ ڈگری") == ["45"]
+    monkeypatch.setattr(llm, "installed_models", lambda: {"gemma4:12b-it-qat"})
+    monkeypatch.setattr(commentary, "unload_ollama", lambda *_: None)
+    used, answers = [], iter([
+        {"lines": [{"id": 0, "text": "یہ 40 ڈگری کا کٹ ہے۔"}]},
+        {"lines": [{"id": 0, "text": "یہ 45 ڈگری کا کٹ ہے۔"}]},
+        {"hooks": ["دیکھیں"], "title": "شیلف", "description": "d", "tags": ["لکڑی"], "thumbnail_texts": ["صرف 4 کیلیں؟]"]},
+        {"lines": []},
+    ])
+
+    def fake(model, prompt, schema, **kwargs):
+        used.append(model)
+        return next(answers, {"lines": []})
+
+    monkeypatch.setattr(llm, "generate_json", fake)
+    cue = EditCue(role="beat", start=0, end=3, source_start=0, source_end=3, narration="That is a forty-five-degree cut.")
+    master = ScriptPackage(language="en-US", style="x", hook="h", script="s", title="Shelf", description="d", cues=[cue], thumbnail_texts=["ONLY 4 NAILS"])
+    package = localize_story(master, language="ur-PK")
+    assert package.cues[0].narration == "یہ 45 ڈگری کا کٹ ہے۔"
+    assert package.thumbnail_texts == ["صرف 4 کیلیں؟"]
+    assert set(used) == {"gemma4:12b-it-qat"}
+
+
+def test_urdu_offers_checked_multilingual_voices():
+    from studio.voices import default_voice_id, voices_for
+
+    names = {voice["voice"] for voice in voices_for("ur-PK")}
+    assert "en-US-AndrewMultilingualNeural" in names and "en-US-AvaMultilingualNeural" not in names
+    assert default_voice_id("ur-PK") == "edge:ur-PK-AsadNeural"

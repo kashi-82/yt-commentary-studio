@@ -1,4 +1,5 @@
 from studio.voices import (
+    MULTILINGUAL_FOR,
     catalog,
     classify_voice,
     default_voice_id,
@@ -70,6 +71,11 @@ def test_voices_are_sorted_ultra_then_recommended_then_standard() -> None:
     order = {"ultra": 0, "recommended": 1, "standard": 2}
     for locale, items in data["voices"].items():
         ranks = [order[voice["tier"]] for voice in items]
+        if locale in MULTILINGUAL_FOR:
+            # Native voices lead there, because the first voice is the default.
+            native = [v["voice"].startswith(locale) for v in items]
+            assert native == sorted(native, reverse=True), locale
+            continue
         assert ranks == sorted(ranks), locale
         if any(voice["tier"] == "ultra" for voice in items):
             assert items[0]["tier"] == "ultra"

@@ -20,6 +20,8 @@ from studio.ffmpeg_tools import raise_if_cancelled
 KEEP_ALIVE = "10m"
 # One size everywhere: Ollama reloads the model whenever it changes.
 NUM_CTX = 8192
+# The language model does not fit on a 6 GB card, so a smaller context leaves more of it on the GPU.
+LANGUAGE_CTX = 4096
 
 
 def ollama_ready() -> bool:
@@ -29,6 +31,20 @@ def ollama_ready() -> bool:
         return False
 
 
+def installed_models() -> set[str]:
+    try:
+        data = httpx.get(f"{settings.ollama_url}/api/tags", timeout=3.0).json()
+        return {str(item.get("name")) for item in data.get("models") or []}
+    except Exception:
+        return set()
+
+
+def language_model() -> str:
+    """The strong language model when it is installed, otherwise the normal script model."""
+    wanted = settings.ollama_language_model
+    return wanted if wanted in installed_models() else settings.ollama_script_model
+
+
 def generate(
     model: str,
     prompt: str,
@@ -36,9 +52,11 @@ def generate(
     images: Sequence[Path | bytes] = (),
     schema: dict[str, Any] | None = None,
     temperature: float = 0.7,
-    num_ctx: int = NUM_CTX,
+    num_ctx: int | None = None,
     num_predict: int = 1600,
 ) -> str:
+    if num_ctx is None:
+        num_ctx = LANGUAGE_CTX if model == settings.ollama_language_model else NUM_CTX
     payload: dict[str, Any] = {
         "model": model,
         "prompt": prompt,

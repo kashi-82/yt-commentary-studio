@@ -45,8 +45,11 @@ if (-not $ollama) {
     try {
         ollama pull qwen3.5:4b
         Write-Ok "Pulled qwen3.5:4b"
+        # Urdu, Hindi and other languages. About 7 GB.
+        ollama pull gemma4:12b-it-qat
+        Write-Ok "Pulled gemma4:12b-it-qat"
     } catch {
-        Write-Warn "Could not pull Ollama models yet. Start Ollama and run: ollama pull qwen3.5:4b"
+        Write-Warn "Could not pull Ollama models yet. Start Ollama and run: ollama pull qwen3.5:4b and ollama pull gemma4:12b-it-qat"
     }
 }
 

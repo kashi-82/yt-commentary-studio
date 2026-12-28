@@ -105,7 +105,11 @@ def write_ass(
     fontsize = 78 if vertical else 58
     if "Nastaliq" in font:
         # Nastaliq letters fill far less of the line height than Latin ones.
-        fontsize = 124 if vertical else 92
+        fontsize = 250 if vertical else 150
+    elif base_font != "Noto Sans":
+        # Hindi, Arabic and similar scripts lose detail at Latin caption sizes.
+        fontsize = 124 if vertical else 82
+    label_size = (78 if vertical else 58) + (40 if "Nastaliq" in base_font else 0)
     size = max(int(round(fontsize * look.scale)), 12)
     # Shorts captions sit above the channel name, title and buttons.
     margin_v = 430 if vertical else 86
@@ -140,15 +144,15 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 {style_line("Default", primary, "&H00000000", border, outline, shadow)}
 {style_line("Pill", _text_on(highlight_color), highlight, 3, pad, 0)}
-Style: Chapter,{base_font},{max(fontsize - 12, 26)},&H0000E5FF,&H0000E5FF,&H00101010,&H96000000,-1,0,0,0,100,100,0,0,3,0,0,8,48,48,54,1
-Style: LowerThird,{base_font},{max(fontsize - 18, 22)},&H00FFFFFF,&H00FFFFFF,&H00101010,&HA0000000,-1,0,0,0,100,100,0,0,3,0,0,1,56,56,92,1
+Style: Chapter,{base_font},{label_size - 12},&H0000E5FF,&H0000E5FF,&H00101010,&H96000000,-1,0,0,0,100,100,0,0,3,0,0,8,48,48,54,1
+Style: LowerThird,{base_font},{label_size - 18},&H00FFFFFF,&H00FFFFFF,&H00101010,&HA0000000,-1,0,0,0,100,100,0,0,3,0,0,1,56,56,92,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     strong = _emphasis_indexes(words, cues)
     shown = [w.model_copy(update={"word": w.word.upper()}) for w in words] if look.upper else words
-    events = _look_events(shown, look, rtl=rtl, vertical=vertical, highlight=highlight, strong=strong, sticker=None if display else _text_on(highlight_color))
+    events = _look_events(shown, look, rtl=rtl, vertical=vertical, highlight=highlight, strong=strong, sticker=None if display else _text_on(highlight_color), native=base_font != "Noto Sans")
 
     for cue in cues:
         if cue.chapter:
@@ -195,17 +199,41 @@ def _emphasis_indexes(words: list[WordTiming], cues: list[EditCue]) -> set[int]:
     return found
 
 
-def group_words(words: list[WordTiming], *, limit: int, max_span: float) -> list[tuple[int, int]]:
-    """Split into fixed caption groups that respect punctuation and pauses."""
+# Short words that belong to the word before them. A caption that starts with one reads as broken.
+CLAUSE_END = ".!?,;:\u060c\u061b\u06d4\u061f\u0964\u3002\uff0c\uff01\uff1f"
+_TRAILING = frozenset(
+    "کا کی کے کو سے میں پر نے تک ہی بھی تو ہے ہیں ہوں تھا تھی تھے گا گی گے والا والی والے کر "
+    "का की के को से में पर ने तक ही भी तो है हैं हूँ था थी थे गा गी गे वाला वाली वाले कर".split()
+)
+
+
+def group_words(
+    words: list[WordTiming], *, limit: int, max_span: float, max_chars: int | None = None
+) -> list[tuple[int, int]]:
+    """Split into fixed caption groups that respect punctuation, pauses, and Urdu and Hindi postpositions."""
     groups: list[tuple[int, int]] = []
     start = 0
     for index, word in enumerate(words):
         last = index == len(words) - 1
         size = index - start + 1
         pause = 0.0 if last else words[index + 1].start - word.end
-        ends_clause = word.word[-1:] in ".!?,;:\u060c\u061b\u06d4\u061f\u0964\u3002\uff0c\uff01\uff1f"
+        ends_clause = word.word[-1:] in CLAUSE_END
         span = word.end - words[start].start
-        if last or size >= limit or span >= max_span or pause > 0.3 or (ends_clause and size >= 2):
+        full = size >= limit or span >= max_span
+        if max_chars and not last:
+            chars = sum(len(w.word) + 1 for w in words[start : index + 2])
+            if chars > max_chars:
+                full = True
+            elif full and size < limit + 2 and not ends_clause:
+                following = words[index + 1 : index + 3]
+                closing = next((n for n, w in enumerate(following, 1) if w.word[-1:] in CLAUSE_END), 0)
+                # Keep postpositions, a number's unit, and the last word or two of a sentence with the line.
+                finishes = closing and size + closing <= limit + 2 and (
+                    sum(len(w.word) + 1 for w in words[start : index + 1 + closing]) <= max_chars
+                )
+                if finishes or word.word.isdigit() or _bare(following[0].word) in _TRAILING:
+                    full = False
+        if last or full or pause > 0.3 or (ends_clause and size >= 2):
             groups.append((start, index + 1))
             start = index + 1
     # A lone trailing word reads as a flicker, so give it to its neighbour.
@@ -243,18 +271,22 @@ def _runs(parts: list[str], *, rtl: bool) -> str:
 
 def _look_events(
     words: list[WordTiming], look: CaptionLook, *, rtl: bool, vertical: bool, highlight: str, strong: set[int],
-    sticker: str | None = None,
+    sticker: str | None = None, native: bool = False,
 ) -> list[str]:
-    """sticker: text colour for a rounded highlight, used where a letter-by-letter box would look jagged."""
-    limit = look.limit
-    if look.mode == "words" and rtl:
-        limit = min(limit, 3)
+    """sticker: text colour for a rounded highlight, used where a letter-by-letter box would look jagged.
+
+    native: the language has its own script. Its words are short, so more of them fit and whole phrases stay together.
+    """
+    limit, span, max_chars = look.limit, look.span, None
+    if native and look.mode in {"words", "reveal"}:
+        # One line only: a right-to-left line made of coloured parts would wrap in the wrong order.
+        limit, span, max_chars = 4, max(span, 2.4), (28 if rtl else 31) if vertical else 40
     if look.mode == "line" and vertical:
         limit = min(limit, 6)
     if look.mode == "single":
         groups = [(index, index + 1) for index in range(len(words))]
     else:
-        groups = group_words(words, limit=limit, max_span=look.span)
+        groups = group_words(words, limit=limit, max_span=span, max_chars=max_chars)
     anchor = r"\an2" if rtl else ""
     events: list[str] = []
     for start, stop in groups:
@@ -288,8 +320,16 @@ def _look_events(
                 continue
             before, after = " ".join(tokens[:offset]), " ".join(tokens[offset + 1 :])
             if look.extra == "pill" and sticker:
-                size = 16 if vertical else 12
-                spoken = f"{{\\bord{size}\\shad0\\3c{highlight}&\\c{sticker}&}}{token}{{\\rDefault}}"
+                # The coloured shape goes on its own layer, under the words, so it never covers a neighbour.
+                size = 20 if vertical else 14
+                parts = [
+                    f"{{\\alpha&HFF&}}{before}" if before else "",
+                    f"{{\\alpha&H00&\\bord{size}\\shad0\\3c{highlight}&\\c{highlight}&}}{token}",
+                    f"{{\\alpha&HFF&}}{after}" if after else "",
+                ]
+                lead = f"{{{anchor}}}" if anchor else ""
+                events.append(_event(words[active].start, end, lead + _runs(parts, rtl=rtl)))
+                spoken = f"{{\\bord0\\shad0\\c{sticker}&}}{token}{{\\rDefault}}"
             elif look.extra == "pill":
                 spoken = f"{{\\rPill}}{token}{{\\rDefault}}"
             else:
@@ -302,6 +342,6 @@ def _look_events(
             entry = look.entry if offset == 0 else ""
             tags = f"{{{anchor}{entry}}}" if anchor or entry else ""
             events.append(
-                _event(words[active].start, end, tags + _runs([before, spoken, after], rtl=rtl), layer=1 if look.extra == "glow" else 0)
+                _event(words[active].start, end, tags + _runs([before, spoken, after], rtl=rtl), layer=1 if look.extra == "glow" or (look.extra == "pill" and sticker) else 0)
             )
     return events

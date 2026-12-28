@@ -459,14 +459,13 @@ REGISTER = {
 LOCALIZE_SCHEMA = {
     "type": "object",
     "properties": {
-        "lines": REWRITE_SCHEMA["properties"]["lines"],
-        "hooks": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+        "hooks": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
         "title": {"type": "string"},
         "description": {"type": "string"},
         "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
         "thumbnail_texts": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3},
     },
-    "required": ["lines", "hooks", "title", "description", "tags", "thumbnail_texts"],
+    "required": ["hooks", "title", "description", "tags", "thumbnail_texts"],
 }
 
 
@@ -497,65 +496,143 @@ def localize_story(
     rules = "\n".join(
         line
         for line in (
-            f"You are a native {label} narrator. Retell this English narration in natural spoken {label}.",
+            f"You are a popular YouTube narrator and a native speaker of {label}. "
+            f"Retell this English narration in the {label} people really speak.",
             REGISTER.get(iso_of(language), ""),
-            "Keep every fact and the order. Do not add claims. Say it the way a local would, not word for word.",
-            f"Write everything in the normal {label} script. Keep a common English tool name only if locals use it, "
-            "spelled in that script.",
-            "Keep every number in digits, exactly as it is.",
+            "First understand what happens in the video, then say it the way a local would. Never translate word for word.",
+            "Pick the meaning that fits the video: in woodworking, nails are the metal ones, not fingernails.",
+            "Keep every fact and the order. Do not add claims. Each line must be a complete, correct sentence of similar length.",
+            f"Write only in the normal {label} script, with no Latin letters. For tools and materials use the word locals say, "
+            "even when it comes from English, spelled in that script. Keep digits as digits.",
             f"Channel voice: {brief.channel_notes[:600]}" if brief.channel_notes else "",
         )
         if line
     )
-    model = settings.ollama_script_model
+    model = llm.language_model()
     package = master.model_copy(deep=True, update={"language": language})
     log(f"Retelling the script in {label}")
     with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
-        texts = [cue.narration for cue in package.cues]
+        # Digits survive translation; spelled-out numbers sometimes change.
+        english = [_digits(cue.narration) for cue in package.cues]
+        texts = list(english)
         size = 14
         for offset in range(0, len(texts), size):
-            batch = texts[offset : offset + size]
+            batch = english[offset : offset + size]
             listing = "\n".join(f"[{i}] {text}" for i, text in enumerate(batch))
-            extra = (
-                f"""
-TITLE: {master.title}
-DESCRIPTION: {master.description}
-HOOK OPTIONS: {" | ".join(master.hook_options)}
-THUMBNAIL TEXTS: {" | ".join(master.thumbnail_texts)}
-TAGS: {", ".join(master.tags)}"""
-                if offset == 0
-                else ""
-            )
-            schema = LOCALIZE_SCHEMA if offset == 0 else REWRITE_SCHEMA
             data = llm.generate_json(
                 model,
-                f"{rules}\n\nReturn one line per number, with the same id.\n\nLINES:\n{listing}\n{extra}",
-                _exactly(schema, "lines", len(batch)),
+                f"{rules}\n\nVIDEO: {master.title}\n\nReturn one line per number, with the same id.\n\nLINES:\n{listing}",
+                _exactly(REWRITE_SCHEMA, "lines", len(batch)),
                 temperature=0.3,
-                num_predict=3500,
+                num_predict=2000,
             )
             for order, item in enumerate(data["lines"]):
                 text = _native_only(str(item.get("text") or ""), language)
                 if not text:
                     raise ValueError("a line came back empty")
                 texts[offset + order] = text
-            if offset == 0:
-                clean = lambda name: [t for t in (_native_only(str(x), language) for x in data.get(name) or []) if t]
-                package.title = (_native_only(str(data.get("title") or ""), language) or master.title)[:95]
-                package.description = _native_only(str(data.get("description") or ""), language) or master.description
-                package.hook_options = clean("hooks")
-                package.tags = list(dict.fromkeys(tag.lstrip("#").strip() for tag in clean("tags")))
-                # A wrong number on the thumbnail is worse than one design fewer.
-                package.thumbnail_texts = [
-                    text for text, original in zip(clean("thumbnail_texts"), master.thumbnail_texts)
-                    if re.findall(r"\d+", text) == re.findall(r"\d+", original)
-                ]
-        texts = _repair_lines(texts, rules=rules, language=language, brief=brief, log=log)
+        log(f"Proofreading the {label} script")
+        texts = _proofread(model, label, language, master.title, english, texts, log)
+        data = llm.generate_json(
+            model,
+            f"""{rules}
+
+This is the information for the same video. Write each item in natural {label}.
+title: at most 70 characters, makes people curious. thumbnail_texts: one for each English text, 2 to 4 short, punchy words
+that a native speaker would put on a thumbnail. Keep numbers in digits.
+
+SCRIPT: {" ".join(texts)[:1500]}
+TITLE: {master.title}
+DESCRIPTION: {master.description}
+HOOK OPTIONS: {" | ".join(master.hook_options[:3])}
+THUMBNAIL TEXTS: {" | ".join(master.thumbnail_texts)}
+TAGS: {", ".join(master.tags)}""",
+            LOCALIZE_SCHEMA,
+            temperature=0.3,
+            num_predict=2000,
+        )
+        # The model sometimes leaves list brackets and quotes at the ends of short texts.
+        clean = lambda name: [t for t in (_native_only(str(x), language).strip("[]{}\"',، ") for x in data.get(name) or []) if t]
+        package.title = (_native_only(str(data.get("title") or ""), language) or master.title)[:95]
+        package.description = _native_only(str(data.get("description") or ""), language) or master.description
+        package.hook_options = clean("hooks")
+        package.tags = list(dict.fromkeys(tag.lstrip("#").strip() for tag in clean("tags")))
+        thumbs = list(zip(master.thumbnail_texts, clean("thumbnail_texts")))
+        checked = _proofread(
+            model, label, language, master.title, [master.title, *(a for a, _ in thumbs)], [package.title, *(b for _, b in thumbs)], log
+        )
+        package.title = checked[0][:95]
+        # A wrong number on the thumbnail is worse than one design fewer.
+        package.thumbnail_texts = [b for (a, _), b in zip(thumbs, checked[1:]) if _numbers(a) == _numbers(b)]
+        texts = _repair_lines(texts, rules=rules, language=language, brief=brief, log=log, model=model)
     for cue, text in zip(package.cues, texts):
         cue.narration = text
         # The English emphasis words do not exist in the new line.
         cue.emphasis = []
     return retime_package(package)
+
+
+def _proofread(
+    model: str, label: str, language: str, title: str, english: list[str], texts: list[str], log: LogFn
+) -> list[str]:
+    """Second look by the same model. It returns only what it corrects, which keeps this pass short."""
+    fixed = list(texts)
+    size = 14
+    for offset in range(0, len(texts), size):
+        part = range(offset, min(offset + size, len(texts)))
+        wrong = [i - offset for i in part if _numbers(english[i]) != _numbers(texts[i])]
+        listing = "\n".join(f"[{i - offset}] English: {english[i]}\n    {label}: {texts[i]}" for i in part)
+        try:
+            data = llm.generate_json(
+                model,
+                f"""You are a strict {label} editor. These {label} lines will be read aloud in a video.
+Look for wrong words, words that do not exist, spelling, gender and number agreement, and phrases no native speaker would say.
+Return only the lines that need a correction, with their id and the full corrected line. Return an empty list if all are correct.
+Keep the facts, the length, the {label} script, and every number in the same digits as the English.
+{f"The numbers are wrong or missing in these lines: {wrong}" if wrong else ""}
+VIDEO: {title}
+{listing}""",
+                REWRITE_SCHEMA,
+                temperature=0.1,
+                num_predict=2000,
+            )
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            log(f"Proofreading skipped: {exc}")
+            break
+        for item in data.get("lines") or []:
+            index = item.get("id")
+            text = _native_only(str(item.get("text") or ""), language)
+            if not isinstance(index, int) or not 0 <= index < len(part) or not text:
+                continue
+            at = offset + index
+            # A correction may not break a number that was right.
+            if _numbers(english[at]) == _numbers(text) or _numbers(english[at]) != _numbers(fixed[at]):
+                fixed[at] = text
+    return fixed
+
+
+_ONES = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split())}
+_TENS = {w: i * 10 for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety".split(), start=2)}
+_NUMBER_WORDS = re.compile(
+    rf"\b(?:({'|'.join(_TENS)})(?:[- ]({'|'.join(list(_ONES)[1:10])}))?|({'|'.join(list(_ONES)[11:])}))\b(?! (?:hundred|thousand|million))", re.I
+)
+
+
+def _digits(text: str) -> str:
+    """Write the numbers from eleven to ninety-nine as digits: "forty-five" becomes "45"."""
+
+    def swap(match: re.Match[str]) -> str:
+        tens, one, teen = match.groups()
+        return str(_ONES[teen.lower()] if teen else _TENS[tens.lower()] + (_ONES[one.lower()] if one else 0))
+
+    return _NUMBER_WORDS.sub(swap, text)
+
+
+def _numbers(text: str) -> list[str]:
+    """All numbers in a line in one form, whichever digits the language uses."""
+    return sorted(str(int(number)) for number in re.findall(r"\d+", text))
 
 
 def _voice_rules(language: str, style: str, brief: ScriptBrief) -> str:
@@ -663,8 +740,9 @@ ORIGINAL SPEECH:
 def write_thumbnail_texts(package: ScriptPackage) -> list[str]:
     """Three short thumbnail lines that make people curious without lying about the video."""
     label = language_info(package.language).get("label", package.language)
+    model = llm.language_model()
     data = llm.generate_json(
-        settings.ollama_script_model,
+        model,
         f"""You write the big words on YouTube thumbnails. Write 8 different ones in {label} for this video.
 Each has 2 to 4 short words, at most 22 characters, and must be true for this video.
 Make the viewer need to know more. Use a different idea each time:
@@ -681,7 +759,7 @@ SCRIPT: {package.script[:2500]}""",
     options = [" ".join(str(t).split()) for t in data.get("texts") or []]
     # The same small model is a better judge than writer, so it checks its own claims.
     checked = llm.generate_json(
-        settings.ollama_script_model,
+        model,
         f"""Check these thumbnail texts against the video script.
 keep: the numbers of the texts that are correct {label}, make sense alone, and claim nothing the script does not say.
 
@@ -817,7 +895,7 @@ def _group_scenes(chunk: list[SceneCut], language: str, minimum: float = 3.2) ->
     return groups
 
 
-def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptBrief, log: LogFn) -> list[str]:
+def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptBrief, log: LogFn, model: str | None = None) -> list[str]:
     problems = lint_lines(lines, language, extra_banned=brief.banned_phrases)
     if not problems:
         return lines
@@ -829,7 +907,7 @@ def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptB
         listing = "\n".join(f'[{i}] {lines[i]}\n    fix: {"; ".join(reasons)}' for i, reasons in batch)
         try:
             data = llm.generate_json(
-                settings.ollama_script_model,
+                model or settings.ollama_script_model,
                 f"{rules}\n\nRewrite each line to fix its problem. Keep the meaning, language and length. "
                 f"Return the same id for each.\n\n{listing}",
                 REWRITE_SCHEMA,
