@@ -27,7 +27,7 @@ SAMPLES = {
 SHAPES = {"shorts": ((1080, 1920), (360, 640)), "long": ((1920, 1080), (640, 360))}
 
 
-def _words(text: str) -> list[WordTiming]:
+def sample_words(text: str) -> list[WordTiming]:
     words, cursor = [], 0.0
     for token in text.split():
         length = 0.2 + 0.035 * len(token)
@@ -50,7 +50,7 @@ def caption_preview(style: str, *, color: str, language: str, shape: str) -> Pat
     crop = ""
     if shape == "card":
         out_w, out_h, crop = 540, 960, ",crop=540:270:0:570"
-    words = _words(text)
+    words = sample_words(text)
     cue = EditCue(start=0, end=words[-1].end, source_start=0, source_end=1, narration=text,
                   emphasis=[words[3].word], word_count=len(words))
     part = uuid4().hex[:8]  # The page can ask for the same sample twice at once.

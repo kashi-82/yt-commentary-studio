@@ -9,3 +9,6 @@ kokoro-onnx>=0.4.9
 onnxruntime>=1.19.0
 demucs>=4.0.1
 soundfile>=0.12.1
+# Finds captions that are already burned into a video.
+rapidocr>=3.10.1
+safetensors>=0.4.5

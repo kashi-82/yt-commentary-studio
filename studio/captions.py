@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 from studio.schemas import EditCue, WordTiming
 from studio.voices import language_info
@@ -61,7 +62,7 @@ LOOKS = {
 }
 
 
-def _ass_time(seconds: float) -> str:
+def ass_time(seconds: float) -> str:
     seconds = max(seconds, 0.0)
     hours = int(seconds // 3600)
     minutes = int((seconds % 3600) // 60)
@@ -69,7 +70,7 @@ def _ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:05.2f}"
 
 
-def _escape(text: str) -> str:
+def escape_text(text: str) -> str:
     return (
         text.replace("\\", r"\\")
         .replace("{", r"\{")
@@ -93,7 +94,12 @@ def write_ass(
     height: int,
     karaoke: bool | None = None,
     highlight_color: str = "#FFD700",
+    center: float | None = None,
+    chapters: bool = True,
+    extra_styles: Sequence[str] = (),
+    extra_events: Sequence[str] = (),
 ) -> Path:
+    """center: height of the captions as a share of the frame, used to cover the place of an old caption."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     look = LOOKS.get(style) or LOOKS["Bold Word-Highlight Karaoke" if height > width or karaoke else "Documentary Clean"]
     base_font = _font_for(language)
@@ -113,8 +119,11 @@ def write_ass(
     size = max(int(round(fontsize * look.scale)), 12)
     # Shorts captions sit above the channel name, title and buttons.
     margin_v = 430 if vertical else 86
+    if center is not None:
+        lowest, highest = (240, 0.8) if vertical else (40, 0.86)
+        margin_v = int(min(max(height * (1 - center) - size / 2, lowest), height * highest))
     primary = "&H00FFFFFF"
-    highlight = _ass_color(highlight_color)
+    highlight = ass_color(highlight_color)
     outline = round((5 if vertical else 4) * look.outline, 1)
     bold = -1 if look.bold or not display else 0
     italic = -1 if look.italic and display else 0
@@ -146,6 +155,7 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
 {style_line("Pill", _text_on(highlight_color), highlight, 3, pad, 0)}
 Style: Chapter,{base_font},{label_size - 12},&H0000E5FF,&H0000E5FF,&H00101010,&H96000000,-1,0,0,0,100,100,0,0,3,0,0,8,48,48,54,1
 Style: LowerThird,{base_font},{label_size - 18},&H00FFFFFF,&H00FFFFFF,&H00101010,&HA0000000,-1,0,0,0,100,100,0,0,3,0,0,1,56,56,92,1
+{chr(10).join(extra_styles)}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -155,22 +165,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events = _look_events(shown, look, rtl=rtl, vertical=vertical, highlight=highlight, strong=strong, sticker=None if display else _text_on(highlight_color), native=base_font != "Noto Sans")
 
     for cue in cues:
-        if cue.chapter:
+        if cue.chapter and chapters:
             events.append(
-                f"Dialogue: 1,{_ass_time(cue.start)},{_ass_time(min(cue.start + 2.4, cue.end))},"
-                f"Chapter,,0,0,0,,{{\\fad(160,180)}}{_escape(cue.chapter)}"
+                f"Dialogue: 1,{ass_time(cue.start)},{ass_time(min(cue.start + 2.4, cue.end))},"
+                f"Chapter,,0,0,0,,{{\\fad(160,180)}}{escape_text(cue.chapter)}"
             )
         if cue.lower_third:
             events.append(
-                f"Dialogue: 1,{_ass_time(cue.start)},{_ass_time(min(cue.start + 3.0, cue.end))},"
-                f"LowerThird,,0,0,0,,{{\\fad(180,200)}}{_escape(cue.lower_third)}"
+                f"Dialogue: 1,{ass_time(cue.start)},{ass_time(min(cue.start + 3.0, cue.end))},"
+                f"LowerThird,,0,0,0,,{{\\fad(180,200)}}{escape_text(cue.lower_third)}"
             )
 
+    events += extra_events
     dest.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
     return dest
 
 
-def _ass_color(value: str) -> str:
+def ass_color(value: str) -> str:
     """#RRGGBB to ASS &HAABBGGRR."""
     match = re.fullmatch(r"#?([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})([0-9A-Fa-f]{2})", value or "")
     if not match:
@@ -260,7 +271,7 @@ def _text_on(value: str) -> str:
 
 
 def _event(start: float, end: float, text: str, *, layer: int = 0) -> str:
-    return f"Dialogue: {layer},{_ass_time(start)},{_ass_time(end)},Default,,0,0,0,,{text}"
+    return f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{text}"
 
 
 def _runs(parts: list[str], *, rtl: bool) -> str:
@@ -290,7 +301,7 @@ def _look_events(
     anchor = r"\an2" if rtl else ""
     events: list[str] = []
     for start, stop in groups:
-        tokens = [_escape(word.word) for word in words[start:stop]]
+        tokens = [escape_text(word.word) for word in words[start:stop]]
         begin, finish = words[start].start, _group_end(words, stop)
 
         if look.extra == "glow":

@@ -28,7 +28,9 @@ from studio.editor import render_language_outputs
 from studio.ffmpeg_tools import JobCancelled, raise_if_cancelled
 from studio.link_import import download, site_name
 from studio.mastering import master_voice
+from studio.old_captions import Band, clean_in_own_process
 from studio.schemas import AnalysisResult, JobOptions, JobRecord, ScriptPackage
+from studio.templates import AUTO, TEMPLATES, Template, choose_template, get_template
 from studio.thumbnails import make_thumbnails
 from studio.tts.router import TTSRouter
 from studio.voiceover import record_lines
@@ -39,7 +41,7 @@ ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
 SCRIPT_VERSION = 3
-RENDER_VERSION = 3
+RENDER_VERSION = 4
 THUMBNAIL_VERSION = 1
 
 
@@ -54,6 +56,8 @@ class _Run:
         self.job = job
         self._progress = progress
         self._amount = job.progress
+        self.template: Template = TEMPLATES["Classic"]
+        self.old_band: Band | None = None
         job.timings = {}
         job.warnings = []
 
@@ -124,6 +128,7 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
         if options.enable_vision:
             _look(run, folder, analysis)
         cache.save_analysis(work, analysis)
+        run.template = _template(run, analysis, work)
         # English first, because the other languages retell it.
         ordered = sorted(languages, key=lambda code: iso_of(code) != "en")
         for index, language in enumerate(ordered):
@@ -134,6 +139,9 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
 
     if options.review_script and not job.approved:
         raise ReviewNeeded()
+
+    if options.replace_old_captions:
+        source = _without_old_captions(run, source, folder)
 
     outputs: dict = {"export_root": str(export_root), "languages": {}}
     router = TTSRouter()
@@ -168,6 +176,35 @@ def _source(run: _Run) -> Path:
         job.source_path, job.source_name = str(path), title
         run.log(f"Downloaded {title}")
     return Path(job.source_path)
+
+
+def _template(run: _Run, analysis: AnalysisResult, work: Path) -> Template:
+    options = run.job.options
+    if options.template != AUTO:
+        return get_template(options.template)
+    note = work / "template.txt"
+    try:
+        # A retry keeps the first choice.
+        return TEMPLATES[note.read_text(encoding="utf-8")]
+    except (OSError, KeyError):
+        chosen = choose_template(analysis, style=options.style, log=run.log)
+        cache.write_atomic(note, chosen.name)
+        return chosen
+
+
+def _without_old_captions(run: _Run, source: Path, folder: Path) -> Path:
+    run.step("clean", 0.48, "Looking for captions that are already in the video")
+    with run.timed("old captions"):
+        try:
+            clean, run.old_band = clean_in_own_process(source, folder, run.log)
+            return clean
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            run.log(f"{WARNING} the old captions in the video could not be removed: {exc}")
+            return source
+        finally:
+            vram_manager.release()
 
 
 def _analyze(run: _Run, source: Path, folder: Path, options: JobOptions) -> AnalysisResult:
@@ -272,7 +309,10 @@ def _produce(
     voice_id = options.voices.get(language) or default_voice_id(language)
 
     skip = {"languages", "voices", "review_script", "brief", "make_thumbnails"}
-    key = cache.digest(RENDER_VERSION, package.model_dump(exclude={"thumbnail_texts"}), voice_id, options.model_dump(exclude=skip))
+    template, automatic = run.template, options.template == AUTO
+    band = run.old_band
+    key = cache.digest(RENDER_VERSION, template.name, band and band.middle,
+                       package.model_dump(exclude=set() if template.title == "open" else {"thumbnail_texts"}), voice_id, options.model_dump(exclude=skip))
     done_file = lang_dir / "rendered.json"
     finished = _finished_render(done_file, key)
     if finished:
@@ -329,15 +369,18 @@ def _produce(
             ambient_wav=Path(analysis.ambient_wav) if analysis.ambient_wav and options.duck_ambient else None,
             music_path=music,
             output_format=options.output_format,
-            caption_style=options.caption_style,
-            caption_style_shorts=options.caption_style_shorts,
+            # With the automatic choice nobody could pick captions to match, so the template brings its own.
+            caption_style=template.captions_long if automatic else options.caption_style,
+            caption_style_shorts=template.captions_shorts if automatic else options.caption_style_shorts,
             duck_ambient=options.duck_ambient,
             source_duration=analysis.duration,
             fps=30 if options.draft else options.fps,
             cinematic_color=options.cinematic_color,
             transition_sfx=options.transition_sfx,
             reframe=options.reframe,
-            caption_color=options.caption_color,
+            caption_color=template.color if automatic else options.caption_color,
+            template=template,
+            old_caption_center=band.middle if band else None,
             draft=options.draft,
             source_rights=options.source_rights,
             log=run.log,
@@ -362,14 +405,17 @@ def _thumbnails(
     options = run.job.options
     if not options.make_thumbnails:
         return
-    key = cache.digest(THUMBNAIL_VERSION, package.thumbnail_texts, package.title, options.caption_color, options.output_format)
+    color = run.template.color if options.template == AUTO else options.caption_color
+    key = cache.digest(
+        THUMBNAIL_VERSION, package.thumbnail_texts, package.title, color, options.output_format, run.old_band is not None
+    )
     made = outputs.get("thumbnails") or []
     if made and outputs.get("thumbnails_key") == key and all(Path(item).exists() for item in made):
         return
     with run.timed("thumbnails"):
         try:
             outputs["thumbnails"] = make_thumbnails(
-                source, analysis, package, export_dir, color=options.caption_color, output_format=options.output_format
+                source, analysis, package, export_dir, color=color, output_format=options.output_format
             )
             outputs["thumbnails_key"] = key
         except JobCancelled:

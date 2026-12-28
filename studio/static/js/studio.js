@@ -12,6 +12,8 @@ const state = {
   looks: [],
   captions: { shorts: "Bold Word-Highlight Karaoke", long: "Documentary Clean" },
   captionTarget: "shorts",
+  template: "Classic",
+  templates: [],
   sourceMode: "file",
 };
 
@@ -77,6 +79,7 @@ async function boot() {
   renderLanguages(catalog);
   bindForm();
   bindNav();
+  loadTemplates();
   loadLooks();
   bindCatalogTools();
   bindUpdateButton();
@@ -518,6 +521,7 @@ function renderSummary() {
     count ? `${count} ${byLink ? "link" : "video"}${count > 1 ? "s" : ""}` : byLink ? "No link yet" : "No video chosen yet",
     `${languages} language${languages === 1 ? "" : "s"}`,
     format,
+    `${state.template} template`,
     `${speedText(document.getElementById("voiceSpeed").value)} voice`,
   ].join(" · ");
 }
@@ -528,6 +532,7 @@ function syncFormat() {
   const tabs = document.getElementById("captionTarget");
   tabs.querySelectorAll("button").forEach((tab) => { tab.hidden = format !== "both" && tab.dataset.target !== format; });
   setCaptionTarget(format === "both" ? state.captionTarget : format);
+  paintTemplates();
   renderSummary();
 }
 
@@ -569,14 +574,68 @@ async function loadLooks() {
     state.captions[state.captionTarget] = event.target.value;
     paintLooks();
   });
-  // Only the samples on screen play.
+  watchSamples("#s-captions");
+  paintLooks();
+}
+
+/** Only the samples on screen play. */
+function watchSamples(section) {
   const watcher = new IntersectionObserver((entries) => entries.forEach(({ target, isIntersecting }) => {
     target.dataset.seen = isIntersecting ? "1" : "";
     if (isIntersecting) playSample(target);
     else target.pause();
   }));
-  document.querySelectorAll("#s-captions video").forEach((clip) => watcher.observe(clip));
-  paintLooks();
+  document.querySelectorAll(`${section} video`).forEach((clip) => watcher.observe(clip));
+}
+
+async function loadTemplates() {
+  const root = document.getElementById("templateList");
+  try {
+    state.templates = (await api("/api/templates")).templates;
+  } catch {
+    root.innerHTML = `<p class="empty">Close the studio and start it again to load the templates.</p>`;
+    return;
+  }
+  const auto = `
+    <label class="look auto">
+      <input type="radio" name="template" value="Auto" />
+      <span class="auto-mark" aria-hidden="true">Auto</span>
+      <b>Auto</b><small>Looks at your footage and picks the template, with captions to match</small>
+    </label>`;
+  root.innerHTML = auto + state.templates.map((item) => `
+    <label class="look">
+      <input type="radio" name="template" value="${escapeHtml(item.name)}" />
+      <video muted loop playsinline preload="metadata" aria-hidden="true"></video>
+      <b>${escapeHtml(item.name)}</b><small>${escapeHtml(item.blurb)}</small>
+    </label>`).join("");
+  root.addEventListener("change", (event) => {
+    state.template = event.target.value;
+    const item = state.templates.find((entry) => entry.name === state.template);
+    if (item) {
+      // The template brings its captions. They can still be changed below.
+      state.captions = { ...item.captions };
+      document.getElementById("captionColor").value = item.color;
+      paintSwatches();
+      paintLooks();
+    }
+    renderSummary();
+  });
+  watchSamples("#s-template");
+  paintTemplates();
+}
+
+function paintTemplates() {
+  const shape = outputFormat() === "long" ? "long" : "shorts";
+  const root = document.getElementById("templateList");
+  root.classList.toggle("wide", shape === "long");
+  root.querySelectorAll(".look").forEach((card) => {
+    const input = card.querySelector("input");
+    input.checked = input.value === state.template;
+    const clip = card.querySelector("video");
+    if (!clip) return;
+    clip.dataset.want = `/api/template-preview?${new URLSearchParams({ name: input.value, shape })}`;
+    if (clip.dataset.seen) playSample(clip);
+  });
 }
 
 function playSample(clip) {
@@ -674,6 +733,8 @@ function readOptions() {
     style: document.getElementById("style").value,
     caption_style: state.captions.long,
     caption_style_shorts: state.captions.shorts,
+    template: state.template,
+    replace_old_captions: document.getElementById("replaceOld").checked,
     remove_vocals: document.getElementById("removeVocals").checked,
     duck_ambient: document.getElementById("duck").checked,
     enable_vision: document.getElementById("vision").checked,
@@ -703,6 +764,7 @@ function applyOptions(options) {
   const checks = {
     removeVocals: "remove_vocals", duck: "duck_ambient", vision: "enable_vision", cinematicColor: "cinematic_color",
     transitionSfx: "transition_sfx", reviewScript: "review_script", draft: "draft", thumbnails: "make_thumbnails",
+    replaceOld: "replace_old_captions",
   };
   const values = {
     style: "style", reframe: "reframe", fps: "fps", captionColor: "caption_color",
@@ -717,6 +779,7 @@ function applyOptions(options) {
     long: options.caption_style || "Documentary Clean",
     shorts: options.caption_style_shorts || "Bold Word-Highlight Karaoke",
   };
+  state.template = options.template || "Classic";
   const format = document.querySelector(`input[name=format][value="${options.output_format}"]`);
   if (format) format.checked = true;
   const brief = options.brief || {};
@@ -983,6 +1046,7 @@ function watchJob(jobId) {
 function stageGroup(stage) {
   if (stage === "master") return "voice";
   if (stage === "done") return "render";
+  if (stage === "clean") return "commentary";
   return stage;
 }
 

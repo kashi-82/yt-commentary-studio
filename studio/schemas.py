@@ -22,6 +22,17 @@ CaptionStyle = Literal[
     "Subtitle Bar",
     "Cinematic Serif",
 ]
+EditTemplate = Literal[
+    "Auto",
+    "Classic",
+    "Viral Punch",
+    "Cinematic Story",
+    "Clean Tutorial",
+    "Spotlight Card",
+    "Dark Mystery",
+    "Satisfying Flow",
+    "Retro Film",
+]
 
 
 class WordTiming(BaseModel):
@@ -122,6 +133,8 @@ class JobOptions(BaseModel):
     style: CommentaryStyle = "Documentary"
     caption_style: CaptionStyle = "Documentary Clean"
     caption_style_shorts: CaptionStyle = "Bold Word-Highlight Karaoke"
+    template: EditTemplate = "Classic"
+    replace_old_captions: bool = True
     remove_vocals: bool = True
     duck_ambient: bool = True
     background_music: str | None = None

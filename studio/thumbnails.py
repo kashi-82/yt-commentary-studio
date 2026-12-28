@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
-from studio.captions import _escape, _font_for
+from studio.captions import _font_for, escape_text
 from studio.config import settings
 from studio.ffmpeg_tools import escape_filter_path, run_ffmpeg
 from studio.schemas import AnalysisResult, ScriptPackage
@@ -118,7 +118,7 @@ Style: T,{font},{size},{tone(color)},&H00FFFFFF,{tone(outline or "#000000")},&H0
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:00.00,0:01:00.00,T,,0,0,0,,{_escape(text)}
+Dialogue: 0,0:00:00.00,0:01:00.00,T,,0,0,0,,{escape_text(text)}
 """,
         encoding="utf-8",
     )

@@ -31,6 +31,8 @@ This Phase 1 MVP is built for:
 - **Edit later:** change a line in a finished job and render again. Only the changed line is recorded.
 - **Cancel and continue:** a cancelled or failed job continues from its last finished step.
 - **Presets:** save the options, voices, channel notes, banned phrases, and example scripts of each channel.
+- **Editing template:** eight looks that set the pace, zooms, transitions, color, frame and captions together, each with a playing sample. *Auto* lets the local model pick one from the footage. Captions and highlight color can still be changed after picking a template.
+- **Replace captions already in the video:** on by default. RapidOCR (Apache 2.0) finds text that keeps changing in one place, LaMa (Apache 2.0, about 200 MB, downloaded once) repaints the picture behind it, and your captions go in the same place. Logos, channel names and signs stay. It takes about seven seconds per second of video on a GTX 1660 SUPER, once per video. Behind moving crowds or fine patterns a soft patch can remain.
 - **Captions:** nine styles, chosen separately for Shorts and long-form. The page plays a sample of each one, drawn by the same renderer as the export, in your language and highlight color. The display fonts (Impact, Arial Black, Segoe UI Black, Bahnschrift, Georgia) come with Windows; other scripts such as Urdu and Hindi use the bundled Noto fonts.
 - **Voice speed:** 0.75x to 1.5x, for the export and for Preview. A new script gets more words for a faster voice so it still fills the video. You can also change the speed of a finished job under *Edit script*; that keeps the text, so the video gets shorter or longer.
 - **Draft:** a 30 fps render for checking the cut.

@@ -22,13 +22,15 @@ from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingRes
 from studio import __version__
 from studio.caption_preview import caption_preview
 from studio.captions import LOOKS
+from studio.template_preview import template_preview
+from studio.templates import TEMPLATES
 from studio.config import settings
 from studio.hardware import system_report
 from studio.cache import cache_size, clear_cache
 from studio.jobs import JobStateError, store
 from studio.link_import import VIDEO_TYPES, LinkError, clean_link, site_name
 from studio.presets import delete_preset, list_presets, save_preset
-from studio.schemas import CaptionStyle, ChannelPreset, JobOptions, PreviewRequest, ScriptEdit
+from studio.schemas import CaptionStyle, EditTemplate, ChannelPreset, JobOptions, PreviewRequest, ScriptEdit
 from studio.script_lint import lint_lines
 from studio.voices import catalog, language_info, resolve_language, search_catalog, voices_payload
 from studio.tts.router import TTSRouter
@@ -142,6 +144,30 @@ def caption_sample(
         path = caption_preview(style, color=color, language=language, shape=shape)
     except Exception as exc:
         raise HTTPException(503, f"Caption preview failed: {exc}") from exc
+    return FileResponse(path, media_type="video/mp4")
+
+
+@app.get("/api/templates")
+def templates() -> dict:
+    return {
+        "templates": [
+            {
+                "name": item.name,
+                "blurb": item.blurb,
+                "captions": {"shorts": item.captions_shorts, "long": item.captions_long},
+                "color": item.color,
+            }
+            for item in TEMPLATES.values()
+        ]
+    }
+
+
+@app.get("/api/template-preview")
+def template_sample(name: EditTemplate, shape: Literal["shorts", "long"] = "shorts") -> FileResponse:
+    try:
+        path = template_preview(name, shape=shape)
+    except Exception as exc:
+        raise HTTPException(503, f"Template preview failed: {exc}") from exc
     return FileResponse(path, media_type="video/mp4")
 
 

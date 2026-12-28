@@ -27,6 +27,7 @@ from studio.hardware import EncoderChoice, detect_encoder
 from studio.mastering import mix_commentary
 from studio.reframe import crop_fraction, shot_centers, write_crop_commands
 from studio.schemas import EditCue, ScriptPackage, WordTiming
+from studio.templates import LIGHT_GRADE, TEMPLATES, Template, card_box, card_mask, card_position, overlay
 
 LogFn = Callable[[str], None]
 
@@ -66,6 +67,8 @@ def render_language_outputs(
     caption_style_shorts: str = "Bold Word-Highlight Karaoke",
     draft: bool = False,
     source_rights: str = "",
+    template: Template = TEMPLATES["Classic"],
+    old_caption_center: float | None = None,
 ) -> dict[str, str]:
     log = log or (lambda _msg: None)
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -80,7 +83,7 @@ def render_language_outputs(
         source_duration=source_duration,
         vo_duration=vo_duration,
         words=words,
-        pace=2.6 if output_format == "shorts" else 3.4,
+        pace=(2.6 if output_format == "shorts" else 3.4) * template.pace,
     )
 
     mixed = work_dir / "mix.wav"
@@ -94,7 +97,7 @@ def render_language_outputs(
     )
     if transition_sfx:
         sfx_mix = work_dir / "mix_sfx.wav"
-        mix_transition_sfx(mixed, sfx_mix, shots, duration=vo_duration)
+        mix_transition_sfx(mixed, sfx_mix, shots, duration=vo_duration, every_cut=bool(template.transition))
         mixed = sfx_mix
 
     visual = work_dir / "visual_timeline.mp4"
@@ -107,6 +110,7 @@ def render_language_outputs(
         fps=fps,
         source_duration=source_duration,
         log=log,
+        template=template,
     )
 
     frozen = find_freezes(visual)
@@ -128,6 +132,7 @@ def render_language_outputs(
         "encoder": encoder.as_dict(),
         "source_duration": source_duration,
         "voice_duration": vo_duration,
+        "template": template.name,
         "shots": len(shots),
         "source_rights": source_rights,
         "originality": originality_report(cues, shots, vo_duration, source_duration),
@@ -137,23 +142,47 @@ def render_language_outputs(
     outputs["script"] = str(script_path)
     outputs["metadata"] = str(meta_path)
 
+    grade = template.grade if cinematic_color else ""
+    stream = video_stream(source)
+    src_w, src_h = int(stream.get("width") or 1920), int(stream.get("height") or 1080)
+
+    def caption_file(dest: Path, style: str, width: int, height: int) -> Path:
+        center = old_caption_center
+        if center is not None:
+            if height > width and reframe == "blur":
+                # The whole picture sits in the middle of the tall frame.
+                shown = min(width / src_w, height / src_h) * src_h / height
+                center = 0.5 + (center - 0.5) * shown
+            if template.card:
+                center = card_position(center, width, height)
+        elif template.card:
+            center = 0.755 if height > width else None
+        styles, events = overlay(
+            template, title=(package.thumbnail_texts or [""])[0] if template.title == "open" else package.title,
+            language=package.language, width=width, height=height, duration=vo_duration, color=caption_color,
+        )
+        return write_ass(
+            dest,
+            words=words,
+            cues=cues,
+            language=package.language,
+            style=style,
+            width=width,
+            height=height,
+            highlight_color=caption_color,
+            center=center,
+            chapters=not (template.title == "stay" and height > width),
+            extra_styles=styles,
+            extra_events=events,
+        )
+
     want_long = output_format in {"long", "both"}
     want_short = output_format in {"shorts", "both"}
 
     if want_long:
         lw = width_long or settings.longform_width
         lh = height_long or settings.longform_height
-        ass = export_dir / "captions.ass"
-        write_ass(
-            ass,
-            words=words,
-            cues=cues,
-            language=package.language,
-            style=caption_style,
-            width=lw,
-            height=lh,
-            highlight_color=caption_color,
-        )
+        ass = caption_file(export_dir / "captions.ass", caption_style, lw, lh)
         long_path = export_dir / "long_16x9.mp4"
         log(f"Rendering long-form {lw}x{lh} with {encoder.video_codec}")
         render_format(
@@ -166,7 +195,10 @@ def render_language_outputs(
             fps=fps,
             mode="long",
             encoder=encoder,
-            cinematic_color=cinematic_color,
+            grade=grade,
+            card=template.card,
+            # A tall video gets a blurred copy of itself at the sides instead of black bars.
+            fill=src_w / src_h < lw / lh * 0.9,
         )
         outputs["long"] = str(long_path)
         outputs["captions"] = str(ass)
@@ -174,21 +206,10 @@ def render_language_outputs(
     if want_short:
         sw = width_short or settings.shorts_width
         sh = height_short or settings.shorts_height
-        ass_short = export_dir / ("captions_shorts.ass" if want_long else "captions.ass")
-        write_ass(
-            ass_short,
-            words=words,
-            cues=cues,
-            language=package.language,
-            style=caption_style_shorts,
-            width=sw,
-            height=sh,
-            highlight_color=caption_color,
-        )
+        name = "captions_shorts.ass" if want_long else "captions.ass"
+        ass_short = caption_file(export_dir / name, caption_style_shorts, sw, sh)
         crop_script = None
         if reframe == "smart":
-            stream = video_stream(source)
-            src_w, src_h = int(stream.get("width") or sw), int(stream.get("height") or sh)
             keep = crop_fraction(src_w, src_h, sw / sh)
             if keep < 0.97:
                 log("Choosing the 9:16 framing for each shot")
@@ -209,7 +230,8 @@ def render_language_outputs(
             fps=fps,
             mode="shorts",
             encoder=encoder,
-            cinematic_color=cinematic_color,
+            grade=grade,
+            card=template.card,
             reframe=reframe,
             crop_script=crop_script,
         )
@@ -465,6 +487,7 @@ def build_visual_timeline(
     fps: int,
     source_duration: float,
     log: LogFn | None = None,
+    template: Template = TEMPLATES["Classic"],
 ) -> Path:
     log = log or (lambda _msg: None)
     clip_dir = dest.parent / "clips"
@@ -478,12 +501,13 @@ def build_visual_timeline(
     # Work in whole frames so hundreds of cuts cannot drift away from the voice.
     edges = [round(shot.start * fps) for shot in shots] + [max(round(duration * fps), 1)]
 
+    lengths = [max(edges[index + 1] - edges[index], 2) for index in range(len(shots))]
+    joins = _plan_joins(shots, lengths, template, fps)
+
     def render(index: int) -> Path:
         shot = shots[index]
-        frames = max(edges[index + 1] - edges[index], 2)
-        if index + 1 < len(shots) and shots[index + 1].chapter:
-            # The crossfade eats this tail, which keeps later cuts on time.
-            frames += round(CHAPTER_FADE * fps)
+        # The next shot blends over these extra frames, so the cuts stay on time.
+        frames = lengths[index] + (joins[index + 1][1] if index + 1 < len(shots) else 0)
         clip = clip_dir / f"clip_{index:03d}.mp4"
         _render_live_clip(
             source,
@@ -494,13 +518,20 @@ def build_visual_timeline(
             src_h=src_h,
             fps=fps,
             source_duration=source_duration,
+            energy=template.energy,
         )
         return clip
 
     with ThreadPoolExecutor(max_workers=CLIP_WORKERS) as pool:
         clip_paths = list(pool.map(render, range(len(shots))))
+        clip_paths = list(
+            pool.map(lambda index: _join_shot(clip_paths, lengths, joins, index, fps=fps), range(len(shots)))
+        )
 
-    _assemble_shots(clip_paths, shots, dest, fps=fps)
+    if len(clip_paths) == 1:
+        shutil.copy2(clip_paths[0], dest)
+    else:
+        _concat_clips(clip_paths, dest)
     actual = media_duration(dest)
     if actual + 0.12 < duration:
         # Fill any shortfall with more live source footage, never a cloned still.
@@ -554,37 +585,42 @@ def build_visual_timeline(
     return dest
 
 
-def _assemble_shots(clip_paths: list[Path], shots: list[EditCue], dest: Path, *, fps: int) -> None:
-    """Join clips without re-encoding, except the pairs around a chapter crossfade."""
-    joined: list[Path] = []
-    for index, clip in enumerate(clip_paths):
-        if joined and shots[index].chapter:
-            previous = joined.pop()
-            out = clip.with_name(f"fade_{index:03d}.mp4")
-            offset = max(media_duration(previous) - CHAPTER_FADE, 0.05)
-            run_ffmpeg(
-                [
-                    "-i",
-                    str(previous),
-                    "-i",
-                    str(clip),
-                    "-filter_complex",
-                    f"[0:v][1:v]xfade=transition=fade:duration={CHAPTER_FADE}:offset={offset:.4f},"
-                    f"fps={fps},format=yuv420p[v]",
-                    "-map",
-                    "[v]",
-                    "-an",
-                    *CLIP_CODEC,
-                    str(out),
-                ]
-            )
-            joined.append(out)
-        else:
-            joined.append(clip)
-    if len(joined) == 1:
-        shutil.copy2(joined[0], dest)
-        return
-    _concat_clips(joined, dest)
+def _plan_joins(
+    shots: list[EditCue], lengths: list[int], template: Template, fps: int
+) -> list[tuple[str, int]]:
+    """The transition into each shot and its length in frames. Zero frames is a hard cut."""
+    joins = [("", 0)]
+    for index in range(1, len(shots)):
+        name, seconds = template.transition, template.transition_seconds
+        if not name and shots[index].chapter:
+            name, seconds = "fade", CHAPTER_FADE
+        frames = min(round(seconds * fps), int(lengths[index] * 0.4)) if name else 0
+        joins.append((name, frames) if frames >= 3 else ("", 0))
+    return joins
+
+
+def _join_shot(
+    clips: list[Path], lengths: list[int], joins: list[tuple[str, int]], index: int, *, fps: int
+) -> Path:
+    """Blend the start of a shot over the extra frames of the one before, and cut its own extra frames."""
+    name, frames = joins[index]
+    tail = joins[index + 1][1] if index + 1 < len(joins) else 0
+    if not frames and not tail:
+        return clips[index]
+    out = clips[index].with_name(f"joined_{index:03d}.mp4")
+    even = f"setpts=PTS-STARTPTS,fps={fps},settb=AVTB"
+    ending = f"trim=end_frame={lengths[index]},setpts=PTS-STARTPTS,fps={fps},format=yuv420p[v]"
+    if frames:
+        inputs = ["-i", str(clips[index - 1]), "-i", str(clips[index])]
+        graph = (
+            f"[0:v]trim=start_frame={lengths[index - 1]},{even}[a];[1:v]{even}[b];"
+            f"[a][b]xfade=transition={name}:duration={frames / fps:.4f}:offset=0,{ending}"
+        )
+    else:
+        inputs = ["-i", str(clips[index])]
+        graph = f"[0:v]{ending}"
+    run_ffmpeg([*inputs, "-filter_complex", graph, "-map", "[v]", "-an", *CLIP_CODEC, str(out)])
+    return out
 
 
 def _concat_clips(paths: list[Path], dest: Path) -> None:
@@ -616,55 +652,61 @@ def render_format(
     fps: int,
     mode: str,
     encoder: EncoderChoice,
-    cinematic_color: bool = True,
+    grade: str = LIGHT_GRADE,
+    card: bool = False,
+    fill: bool = False,
     reframe: str = "center",
     crop_script: Path | None = None,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     ass_path = escape_filter_path(ass)
-    color = "eq=contrast=1.06:saturation=1.08:brightness=0.012," if cinematic_color else ""
-    captions = f"ass='{ass_path}':fontsdir='{escape_filter_path(settings.fonts_dir)}'"
-    if mode == "shorts" and reframe == "blur":
+    color = f"{grade}," if grade else ""
+    # Color filters can leave RGB behind, and captions drawn on that come out grey instead of black and white.
+    look = f"{color}fps={fps},setsar=1,format=yuv420p,{captions_at(ass_path)}"
+    if fill or (mode == "shorts" and reframe == "blur"):
         vf = (
             f"split[a][b];[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},scale={width // 4}:-2,gblur=sigma=12,scale={width}:{height},"
             f"eq=brightness=-0.10[bg];[b]scale={width}:{height}:force_original_aspect_ratio=decrease[fg];"
-            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,{color}fps={fps},setsar=1,{captions}"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2"
         )
     elif mode == "shorts" and crop_script:
         vf = (
             f"sendcmd=f='{escape_filter_path(crop_script)}',scale=-2:{height},"
-            f"crop@reframe=w={width}:h={height}:x=(iw-ow)/2:y=0,{color}fps={fps},setsar=1,{captions}"
+            f"crop@reframe=w={width}:h={height}:x=(iw-ow)/2:y=0"
         )
     elif mode == "shorts":
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},"
-            f"scale={width}:{height},"
-            f"{color}"
-            f"fps={fps},"
-            f"setsar=1,"
-            f"{captions}"
+            f"scale={width}:{height}"
         )
     else:
         vf = (
             f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
-            f"scale={width}:{height},"
-            f"{color}"
-            f"fps={fps},"
-            f"setsar=1,"
-            f"{captions}"
+            f"scale={width}:{height}"
+        )
+    masks: list[str] = []
+    if card:
+        x, y, card_w, card_h = card_box(width, height)
+        masks = ["-i", str(card_mask(dest.with_name("card_mask.png"), width, height))]
+        vf += (
+            f",split[back][front];[back]scale={width // 6}:-2,gblur=sigma=9,scale={width}:{height},"
+            f"eq=brightness=-0.16:saturation=0.9[backdrop];"
+            f"[front]scale={card_w}:{card_h}:force_original_aspect_ratio=increase,crop={card_w}:{card_h},format=yuva420p[pane];"
+            f"[2:v]format=gray[round];[pane][round]alphamerge[card];[backdrop][card]overlay={x}:{y}"
         )
     args = [
         "-i",
         str(visual),
         "-i",
         str(audio),
-        "-vf",
-        vf,
+        *masks,
+        "-filter_complex",
+        f"[0:v]{vf},{look}[picture]",
         "-map",
-        "0:v:0",
+        "[picture]",
         "-map",
         "1:a:0",
         "-c:v",
@@ -683,6 +725,7 @@ def render_format(
     ]
     try:
         run_ffmpeg(args)
+        dest.with_name("card_mask.png").unlink(missing_ok=True)
     except JobCancelled:
         raise
     except Exception:
@@ -707,12 +750,18 @@ def render_format(
                 fps=fps,
                 mode=mode,
                 encoder=soft,
-                cinematic_color=cinematic_color,
+                grade=grade,
+                card=card,
+                fill=fill,
                 reframe=reframe,
                 crop_script=crop_script,
             )
         raise
     return dest
+
+
+def captions_at(ass_path: str) -> str:
+    return f"ass='{ass_path}':fontsdir='{escape_filter_path(settings.fonts_dir)}'"
 
 
 def _render_live_clip(
@@ -725,6 +774,7 @@ def _render_live_clip(
     src_h: int,
     fps: int,
     source_duration: float,
+    energy: float = 1.0,
 ) -> None:
     read_dur = max(target_duration + 0.12, 0.35)
     src_start = min(max(shot.source_start, 0.0), max(source_duration - 0.2, 0.0))
@@ -732,7 +782,7 @@ def _render_live_clip(
         src_start = max(0.0, source_duration - read_dur)
     zoom = 1.15 if shot.punch_in else max(min(shot.zoom, 1.15), 1.06)
     pan = shot.pan or "center"
-    vf = _ken_burns_filter(src_w, src_h, fps, zoom, pan, target_duration, punch_in=shot.punch_in)
+    vf = _ken_burns_filter(src_w, src_h, fps, zoom, pan, target_duration, punch_in=shot.punch_in, energy=energy)
     args = [
         "-ss",
         f"{src_start:.3f}",
@@ -780,10 +830,11 @@ def _ken_burns_filter(
     duration: float,
     *,
     punch_in: bool = False,
+    energy: float = 1.0,
 ) -> str:
     frames = max(int(math.ceil(duration * fps)), 2)
-    start_zoom = 1.10 if punch_in else 1.0
-    end_zoom = max(zoom, start_zoom + 0.05)
+    start_zoom = 1 + 0.10 * energy if punch_in else 1.0
+    end_zoom = max(1 + (zoom - 1) * energy, start_zoom + 0.05 * energy)
     # zoompan d=1 consumes each live frame, so motion never stalls on a still.
     z_expr = f"{start_zoom:.4f}+({end_zoom - start_zoom:.4f})*on/{frames}"
     if pan == "left":
@@ -809,7 +860,9 @@ def _ken_burns_filter(
     )
 
 
-def mix_transition_sfx(mix: Path, dest: Path, shots: list[EditCue], *, duration: float) -> Path:
+def mix_transition_sfx(
+    mix: Path, dest: Path, shots: list[EditCue], *, duration: float, every_cut: bool = False
+) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     whoosh = dest.with_name("whoosh.wav")
     run_ffmpeg(
@@ -823,14 +876,14 @@ def mix_transition_sfx(mix: Path, dest: Path, shots: list[EditCue], *, duration:
             str(whoosh),
         ]
     )
-    stamps = [shot.start for shot in shots[1:] if shot.chapter or shot.punch_in]
+    stamps = [shot.start for shot in shots[1:] if every_cut or shot.chapter or shot.punch_in]
     if not stamps:
         shutil.copy2(mix, dest)
         return dest
     inputs = ["-i", str(mix)]
     filters = ["[0:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[base]"]
     labels = ["[base]"]
-    for index, stamp in enumerate(stamps[:12], start=1):
+    for index, stamp in enumerate(stamps[: 30 if every_cut else 12], start=1):
         inputs += ["-i", str(whoosh)]
         delay_ms = max(int(stamp * 1000), 0)
         filters.append(f"[{index}:a]adelay={delay_ms}|{delay_ms},volume=0.22[s{index}]")

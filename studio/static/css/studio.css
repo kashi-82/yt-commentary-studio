@@ -181,6 +181,11 @@ label:has(:checked) .shape { border-color: var(--accent); }
 .frame figcaption { color: var(--muted); font-size: 13px; }
 .looks { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
 .look { position: relative; gap: 0; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: var(--surface); cursor: pointer; transition: border-color 0.15s; align-content: start; }
+.templates { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+.templates .look video, .auto-mark { aspect-ratio: 9 / 16; }
+.templates.wide { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+.templates.wide .look video, .templates.wide .auto-mark { aspect-ratio: 16 / 9; }
+.auto-mark { display: grid; place-items: center; width: 100%; background: var(--accent); color: var(--surface); font-size: 26px; font-weight: 700; }
 .look:hover { border-color: var(--line-strong); }
 .look:has(:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 .look input { position: absolute; right: 10px; top: 10px; width: 20px; height: 20px; margin: 0; z-index: 1; }
