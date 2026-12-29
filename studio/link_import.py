@@ -49,8 +49,14 @@ YOUTUBE_CLIENTS: tuple[str | None, ...] = (
 )
 COOKIE_CLIENTS: tuple[str | None, ...] = (None, "web_embedded", "web", "mweb", "tv")
 COOKIE_CHOICES = ("auto", "off", "chrome", "edge", "firefox")
-BACKOFF_SECONDS = 0.8
+BACKOFF_SECONDS = 0
 SETTINGS_NAME = "link_settings.json"
+LAST_CLIENT_KEY = "last_youtube_client"
+DEFAULT_CLIENT_NAME = "default"
+FULL_SHORT_SIDE = 1080
+PROBE_SOCKET_TIMEOUT = 5
+DOWNLOAD_SOCKET_TIMEOUT = 15
+CONCURRENT_FRAGMENTS = 8
 
 
 class _Quiet:
@@ -73,15 +79,25 @@ def settings_path() -> Path:
     return settings.data_dir / SETTINGS_NAME
 
 
-def link_settings() -> dict[str, str]:
+def _read_settings_file() -> dict:
     path = settings_path()
-    choice = "auto"
-    if path.exists():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            choice = str(raw.get("cookie_browser") or "auto")
-        except (OSError, ValueError, TypeError):
-            choice = "auto"
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _write_settings_file(payload: dict) -> None:
+    settings.ensure_dirs()
+    settings_path().write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def link_settings() -> dict[str, str]:
+    raw = _read_settings_file()
+    choice = str(raw.get("cookie_browser") or "auto")
     if choice not in COOKIE_CHOICES:
         choice = "auto"
     return {"cookie_browser": choice}
@@ -91,9 +107,47 @@ def save_link_settings(cookie_browser: str) -> dict[str, str]:
     choice = (cookie_browser or "auto").strip().lower()
     if choice not in COOKIE_CHOICES:
         raise LinkError("Choose auto, off, chrome, edge, or firefox for YouTube cookies.")
-    settings.ensure_dirs()
-    settings_path().write_text(json.dumps({"cookie_browser": choice}, indent=2), encoding="utf-8")
+    payload = _read_settings_file()
+    payload["cookie_browser"] = choice
+    _write_settings_file(payload)
     return {"cookie_browser": choice}
+
+
+def _client_store_name(client: str | None) -> str:
+    return client or DEFAULT_CLIENT_NAME
+
+
+def remembered_youtube_client() -> tuple[bool, str | None]:
+    """Return (found, client). client is None when the remembered choice is yt-dlp's default."""
+    raw = _read_settings_file().get(LAST_CLIENT_KEY)
+    if raw is None or raw == "":
+        return False, None
+    name = str(raw)
+    if name == DEFAULT_CLIENT_NAME:
+        return True, None
+    known = {item for item in YOUTUBE_CLIENTS if item} | {item for item in COOKIE_CLIENTS if item}
+    if name in known:
+        return True, name
+    return False, None
+
+
+def remember_youtube_client(client: str | None) -> None:
+    payload = _read_settings_file()
+    payload.setdefault("cookie_browser", link_settings()["cookie_browser"])
+    payload[LAST_CLIENT_KEY] = _client_store_name(client)
+    _write_settings_file(payload)
+
+
+def youtube_client_order() -> tuple[str | None, ...]:
+    """Cookie-less clients, with the last working client first."""
+    found, remembered = remembered_youtube_client()
+    if not found:
+        return YOUTUBE_CLIENTS
+    ordered = [remembered]
+    for client in YOUTUBE_CLIENTS:
+        if client != remembered:
+            ordered.append(client)
+    return tuple(ordered)
 
 
 def clean_link(value: str) -> str:
@@ -295,6 +349,41 @@ def quality_accepted(file_height: int, file_short: int, best_height: int, best_s
     return True
 
 
+def quality_ready_to_stop(
+    height: int,
+    short: int,
+    best_height: int,
+    best_short: int,
+    listed_height: int = 0,
+    listed_short: int = 0,
+) -> bool:
+    """True when this picture is good enough to stop trying more clients."""
+    got_height = height or listed_height
+    got_short = short or listed_short or got_height
+    if got_height <= 0 and got_short <= 0:
+        return False
+    compare_height = best_height or listed_height
+    compare_short = best_short or listed_short
+    if compare_height or compare_short:
+        if not quality_accepted(got_height, got_short, compare_height, compare_short):
+            return False
+        if best_height or best_short:
+            # Known best from earlier probes: stop only when this result is full quality
+            # or it already matches a best that is itself below 1080 after the chain ends.
+            if got_short >= FULL_SHORT_SIDE or got_height >= FULL_SHORT_SIDE:
+                return True
+            return False
+    if got_short >= FULL_SHORT_SIDE or got_height >= FULL_SHORT_SIDE:
+        return True
+    listed_max_height = listed_height
+    listed_max_short = listed_short or listed_height
+    if listed_max_height and got_height >= listed_max_height and (
+        listed_max_short >= FULL_SHORT_SIDE or listed_max_height >= FULL_SHORT_SIDE
+    ):
+        return True
+    return False
+
+
 def _clear_sources(folder: Path) -> None:
     for path in folder.glob("source.*"):
         path.unlink(missing_ok=True)
@@ -334,14 +423,20 @@ def _base_options(folder: Path, progress: Callable[[dict], None]) -> dict:
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
-        "retries": 5,
+        "retries": 3,
         "fragment_retries": 5,
-        "socket_timeout": 30,
+        "extractor_retries": 2,
+        "socket_timeout": DOWNLOAD_SOCKET_TIMEOUT,
         "windowsfilenames": True,
         "cachedir": str(settings.cache_dir / "links"),
         "overwrites": True,
-        "sleep_interval_requests": 1,
+        "sleep_interval_requests": 0,
+        "concurrent_fragment_downloads": CONCURRENT_FRAGMENTS,
     }
+    aria2 = shutil.which("aria2c")
+    if aria2:
+        options["external_downloader"] = aria2
+        options["external_downloader_args"] = {"aria2c": ["-x", "8", "-s", "8", "-k", "1M"]}
     if not ejs_available():
         options["remote_components"] = {"ejs:github"}
     return options
@@ -368,29 +463,100 @@ def _client_label(client: str | None, browser: str | None = None) -> str:
     return f"{name} + {browser} cookies" if browser else name
 
 
+def _resolve_info(ydl, link: str) -> dict:
+    raise_if_cancelled()
+    info = ydl.extract_info(link, download=False)
+    if info and info.get("_type") == "playlist":
+        entries = [entry for entry in info.get("entries") or [] if entry]
+        if len(entries) != 1:
+            raise LinkError("This link opens a list of videos. Paste the link of one video.")
+        target = entries[0].get("webpage_url") or entries[0].get("url")
+        info = entries[0] if entries[0].get("formats") else ydl.extract_info(target, download=False)
+    if not info:
+        raise LinkError("No video was found at this link.")
+    if info.get("is_live") or info.get("live_status") == "is_upcoming":
+        raise LinkError("This is a live stream. Use the link after the stream has ended.")
+    return info
+
+
 def _extract_once(link: str, folder: Path, options: dict) -> tuple[dict, Path]:
     from yt_dlp import YoutubeDL
 
     _clear_sources(folder)
     with YoutubeDL(options) as ydl:
-        raise_if_cancelled()
-        info = ydl.extract_info(link, download=False)
-        if info and info.get("_type") == "playlist":
-            entries = [entry for entry in info.get("entries") or [] if entry]
-            if len(entries) != 1:
-                raise LinkError("This link opens a list of videos. Paste the link of one video.")
-            target = entries[0].get("webpage_url") or entries[0].get("url")
-            info = entries[0] if entries[0].get("formats") else ydl.extract_info(target, download=False)
-        if not info:
-            raise LinkError("No video was found at this link.")
-        if info.get("is_live") or info.get("live_status") == "is_upcoming":
-            raise LinkError("This is a live stream. Use the link after the stream has ended.")
+        info = _resolve_info(ydl, link)
         raise_if_cancelled()
         ydl.process_ie_result(info, download=True)
     path = _source_file(folder)
     if not path:
         raise LinkError("This link has no video that the studio can use.")
     return info, path
+
+
+def _youtube_options(
+    folder: Path,
+    progress: Callable[[dict], None],
+    *,
+    client: str | None,
+    browser: str | None,
+    probing: bool,
+) -> dict:
+    options = _base_options(folder, progress)
+    if probing:
+        options["skip_download"] = True
+        options["socket_timeout"] = PROBE_SOCKET_TIMEOUT
+        options["retries"] = 1
+        options["fragment_retries"] = 1
+        options["extractor_retries"] = 1
+        options.pop("external_downloader", None)
+        options.pop("external_downloader_args", None)
+    if client:
+        options["extractor_args"] = {"youtube": {"player_client": [client]}}
+    if browser:
+        options["cookiesfrombrowser"] = (browser,)
+    return options
+
+
+def _youtube_probe(
+    link: str,
+    folder: Path,
+    log: LogFn,
+    *,
+    client: str | None,
+    browser: str | None,
+    progress: Callable[[dict], None],
+) -> dict:
+    from yt_dlp import YoutubeDL
+
+    options = _youtube_options(folder, progress, client=client, browser=browser, probing=True)
+    with YoutubeDL(options) as ydl:
+        return _resolve_info(ydl, link)
+
+
+def _youtube_download(
+    link: str,
+    folder: Path,
+    log: LogFn,
+    *,
+    client: str | None,
+    browser: str | None,
+    progress: Callable[[dict], None],
+    info: dict | None = None,
+) -> tuple[dict, Path]:
+    from yt_dlp import YoutubeDL
+
+    options = _youtube_options(folder, progress, client=client, browser=browser, probing=False)
+    _clear_sources(folder)
+    with YoutubeDL(options) as ydl:
+        resolved = info if info and info.get("formats") else _resolve_info(ydl, link)
+        if resolved.get("is_live") or resolved.get("live_status") == "is_upcoming":
+            raise LinkError("This is a live stream. Use the link after the stream has ended.")
+        raise_if_cancelled()
+        ydl.process_ie_result(resolved, download=True)
+    path = _source_file(folder)
+    if not path:
+        raise LinkError("This link has no video that the studio can use.")
+    return resolved, path
 
 
 def _youtube_attempt(
@@ -402,12 +568,7 @@ def _youtube_attempt(
     browser: str | None,
     progress: Callable[[dict], None],
 ) -> tuple[dict, Path]:
-    options = _base_options(folder, progress)
-    if client:
-        options["extractor_args"] = {"youtube": {"player_client": [client]}}
-    if browser:
-        options["cookiesfrombrowser"] = (browser,)
-    return _extract_once(link, folder, options)
+    return _youtube_download(link, folder, log, client=client, browser=browser, progress=progress)
 
 
 def _sleep_backoff() -> None:
@@ -433,7 +594,8 @@ def download_youtube(link: str, folder: Path, log: LogFn) -> tuple[Path, str]:
     last_error = ""
     saw_busy = False
     title = site_name(link)
-    held: tuple[Path, str, int, int, int, str] | None = None
+    held: tuple[Path, str, int, int, int, str, str | None] | None = None
+    fallback: tuple[str | None, str | None, dict, int, int] | None = None
 
     def note_error(label: str, message: str) -> None:
         nonlocal last_error, saw_busy
@@ -444,71 +606,129 @@ def download_youtube(link: str, folder: Path, log: LogFn) -> tuple[Path, str]:
         short = re.sub(r"\s+", " ", message).strip()[:160]
         log(f"YouTube attempt {label}: {reason}. {short}")
 
-    def consider(client: str | None, browser: str | None) -> tuple[Path, str] | None:
-        nonlocal best_height, best_short, last_error, title, held
-        label = _client_label(client, browser)
-        try:
-            info, path = _youtube_attempt(link, folder, log, client=client, browser=browser, progress=progress)
-        except (LinkError, JobCancelled):
-            raise
-        except DownloadError as exc:
-            raise_if_cancelled()
-            note_error(label, str(exc))
-            return None
-        except Exception as exc:
-            raise_if_cancelled()
-            note_error(label, str(exc))
-            return None
+    def catch_client_error(label: str, exc: Exception) -> None:
+        if isinstance(exc, (LinkError, JobCancelled)):
+            raise exc
+        raise_if_cancelled()
+        note_error(label, str(exc))
 
-        offered_h, offered_short = format_quality(info.get("formats"), info)
-        best_height = max(best_height, offered_h)
-        best_short = max(best_short, offered_short)
-        width, height, short = file_quality(path)
+    def keep_file(path: Path, info: dict, client: str | None, browser: str | None, width: int, height: int, short: int) -> None:
+        nonlocal held, title
+        label = _client_label(client, browser)
         title = " ".join(str(info.get("title") or "").split())[:120] or title
-        log(f"YouTube attempt {label}: got {width}x{height}")
-        if not quality_accepted(height, short, offered_h or height, offered_short or short):
-            attempts.append(f"{label} ({width}x{height}, below the formats this client listed)")
         kept = folder / f"candidate_{client or 'default'}_{browser or 'anon'}{path.suffix.lower() or '.mp4'}"
         path.replace(kept)
         if held is None or short > held[4] or (short == held[4] and height > held[3]):
             if held:
                 held[0].unlink(missing_ok=True)
-            held = (kept, title, width, height, short, label)
+            held = (kept, title, width, height, short, label, client)
         else:
             kept.unlink(missing_ok=True)
         _clear_sources(folder)
-        return None
 
-    def best_matches_offer() -> bool:
+    def finish_held() -> tuple[Path, str] | None:
+        if not held:
+            return None
+        if not (
+            quality_accepted(held[3], held[4], best_height, best_short)
+            or quality_ready_to_stop(held[3], held[4], best_height, best_short)
+        ):
+            return None
+        remember_youtube_client(held[6])
+        path = _ensure_mp4(held[0], log)
+        width, height, _short = file_quality(path)
+        log(f"YouTube download used {held[5]} at {width}x{height}")
+        return path, held[1]
+
+    def download_choice(client: str | None, browser: str | None, info: dict | None) -> bool:
+        """Download once from the chosen client. True when the file is good enough to stop."""
+        nonlocal best_height, best_short
+        label = _client_label(client, browser)
+        try:
+            got, path = _youtube_download(
+                link, folder, log, client=client, browser=browser, progress=progress, info=info
+            )
+        except (DownloadError, Exception) as exc:
+            catch_client_error(label, exc)
+            return False
+        offered_h, offered_short = format_quality(got.get("formats"), got)
+        best_height = max(best_height, offered_h)
+        best_short = max(best_short, offered_short)
+        width, height, short = file_quality(path)
+        log(f"YouTube attempt {label}: got {width}x{height}")
+        if not quality_accepted(height, short, offered_h or height, offered_short or short):
+            attempts.append(f"{label} ({width}x{height}, below the formats this client listed)")
+        keep_file(path, got, client, browser, width, height, short)
+        return quality_ready_to_stop(height, short, best_height, best_short, offered_h, offered_short)
+
+    def consider_probe(client: str | None, browser: str | None) -> bool:
+        """Probe one client. Download immediately when the listed picture is already full quality."""
+        nonlocal best_height, best_short, fallback
+        label = _client_label(client, browser)
+        try:
+            info = _youtube_probe(link, folder, log, client=client, browser=browser, progress=progress)
+        except (DownloadError, Exception) as exc:
+            catch_client_error(label, exc)
+            return False
+        offered_h, offered_short = format_quality(info.get("formats"), info)
+        best_height = max(best_height, offered_h)
+        best_short = max(best_short, offered_short)
+        log(f"YouTube probe {label}: listed {offered_h}p" if offered_h else f"YouTube probe {label}: formats ready")
+        if fallback is None or offered_short > fallback[4] or (offered_short == fallback[4] and offered_h > fallback[3]):
+            fallback = (client, browser, info, offered_h, offered_short)
+        if quality_ready_to_stop(offered_h, offered_short, best_height, best_short, offered_h, offered_short):
+            return download_choice(client, browser, info)
+        return False
+
+    def run_plan(plan: list[tuple[str | None, str | None]]) -> bool:
+        for index, (client, browser) in enumerate(plan):
+            if index:
+                _sleep_backoff()
+            if consider_probe(client, browser):
+                return True
+        return False
+
+    def held_matches_best() -> bool:
         return bool(held) and quality_accepted(held[3], held[4], best_height, best_short)
 
-    plan: list[tuple[str | None, str | None]] = [(client, None) for client in YOUTUBE_CLIENTS]
-    for index, (client, browser) in enumerate(plan):
-        if index:
-            _sleep_backoff()
-        consider(client, browser)
+    def download_fallback_if_needed() -> None:
+        if fallback and not held_matches_best():
+            download_choice(fallback[0], fallback[1], fallback[2])
+
+    plan: list[tuple[str | None, str | None]] = [(client, None) for client in youtube_client_order()]
+    if run_plan(plan):
+        finished = finish_held()
+        if finished:
+            return finished
+
+    download_fallback_if_needed()
+    finished = finish_held()
+    if finished:
+        return finished
 
     browsers = cookie_browsers()
-    if browsers and not best_matches_offer():
+    if browsers and not held_matches_best():
         log("Cookie-less YouTube downloads did not return the best quality. Trying this PC's own browser cookies.")
         for browser in browsers:
-            for client in COOKIE_CLIENTS:
-                _sleep_backoff()
-                consider(client, browser)
-                if best_matches_offer() and held and held[4] >= 720:
-                    break
-            if best_matches_offer() and held and held[4] >= 720:
+            cookie_plan = [(client, browser) for client in COOKIE_CLIENTS]
+            if run_plan(cookie_plan):
+                finished = finish_held()
+                if finished:
+                    return finished
+            if held_matches_best() and held and held[4] >= 720:
                 break
+        download_fallback_if_needed()
+        finished = finish_held()
+        if finished:
+            return finished
     if link_settings()["cookie_browser"] == "off":
         attempts.append("browser cookies (turned off)")
     elif not browsers:
         attempts.append("browser cookies (no Chrome, Edge, or Firefox profile found)")
 
-    if held and quality_accepted(held[3], held[4], best_height, best_short):
-        path = _ensure_mp4(held[0], log)
-        width, height, _short = file_quality(path)
-        log(f"YouTube download used {held[5]} at {width}x{height}")
-        return path, held[1]
+    finished = finish_held()
+    if finished:
+        return finished
     if held:
         held[0].unlink(missing_ok=True)
 
