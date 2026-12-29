@@ -9,6 +9,7 @@ from studio.tts.clone_engine import CloneEngine
 from studio.tts.edge_engine import EdgeEngine
 from studio.tts.fallback_engine import FallbackEngine
 from studio.tts.kokoro_engine import KokoroEngine
+from studio.tts.libra_engine import LibraEngine
 from studio.voices import default_voice_id, language_info, parse_voice_id, voices_for
 
 
@@ -16,6 +17,7 @@ class TTSRouter:
     def __init__(self) -> None:
         self.kokoro = KokoroEngine()
         self.edge = EdgeEngine()
+        self.libra = LibraEngine()
         self.clone = CloneEngine()
         self.fallback = FallbackEngine()
 
@@ -23,6 +25,7 @@ class TTSRouter:
         return {
             "kokoro": self.kokoro,
             "edge": self.edge,
+            "libra": self.libra,
             "clone": self.clone,
             "fallback": self.fallback,
         }

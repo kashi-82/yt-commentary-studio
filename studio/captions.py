@@ -18,8 +18,9 @@ class CaptionLook:
     name: str
     blurb: str
     # line: whole phrases. words: the spoken word is marked. reveal: words appear as spoken. single: one at a time.
+    # fade: words fade in one by one.
     mode: str
-    # Windows fonts for Latin and Cyrillic text. Other scripts keep the language's own font.
+    # Windows fonts and the ones in assets/fonts, for Latin text. Other scripts keep the language's own font.
     font: str | None = None
     scale: float = 1.0
     limit: int = 4
@@ -30,9 +31,12 @@ class CaptionLook:
     spacing: float = 0.0
     outline: float = 1.0
     shadow: float = 2.0
-    # box: a dark bar behind the text. pill: a coloured box behind the spoken word. glow: coloured light.
+    # box: a dark bar behind the text. paper: a white one. pill: a coloured box behind the spoken word.
+    # glow: coloured light. soft: white light. underline: a line under the spoken word.
     extra: str = ""
     entry: str = ""
+    stack: bool = False  # Each word on its own line.
+    cycle: tuple[str, ...] = ()  # Single words take turns in these colors, after the highlight color.
 
 
 LOOKS = {
@@ -58,8 +62,32 @@ LOOKS = {
         CaptionLook("Cinematic Serif", "Quiet film-style italics for documentaries", "line", font="Georgia", limit=7,
                     span=3.0, scale=0.92, bold=False, italic=True, spacing=0.5, outline=0.35, shadow=3,
                     entry=r"\fad(220,180)"),
+        CaptionLook("Color Switch", "One heavy word at a time, each in a new color", "single", font="Poppins Black",
+                    scale=1.95, limit=1, bold=False, outline=2, shadow=3, cycle=("#ffffff", "#35e0ff", "#4dff6a"),
+                    entry=r"\fscx78\fscy78\t(0,70,\fscx104\fscy104)\t(70,130,\fscx100\fscy100)"),
+        CaptionLook("Soft Glow Capitals", "Slim white capitals with soft light, words fade in", "fade", font="Poppins SemiBold",
+                    limit=4, span=2.6, scale=1.25, upper=True, bold=False, spacing=2, outline=0.15, shadow=0, extra="soft"),
+        CaptionLook("Comic Burst", "Playful comic letters that bounce in", "words", font="Bangers", scale=1.7, limit=3,
+                    span=1.5, upper=True, bold=False, spacing=2, outline=1.4, shadow=5,
+                    entry=r"\frz-4\fscx70\fscy70\t(0,110,\frz2\fscx106\fscy106)\t(110,170,\frz0\fscx100\fscy100)"),
+        CaptionLook("Marker Note", "Hand-written marker, friendly and personal", "line", font="Permanent Marker", limit=5,
+                    span=2.4, scale=0.95, bold=False, outline=0.9, shadow=3, entry=r"\fad(70,60)"),
+        CaptionLook("Typewriter", "Old typewriter words that appear one by one", "reveal", font="Special Elite", limit=6,
+                    span=2.8, scale=0.92, bold=False, outline=0.8, shadow=2),
+        CaptionLook("Headline Condensed", "Tall narrow newspaper capitals with key words in color", "line", font="Bebas Neue",
+                    limit=6, span=2.6, scale=1.3, upper=True, bold=False, spacing=1.5, outline=0.6, shadow=3,
+                    entry=r"\fad(60,60)"),
+        CaptionLook("Stacked Impact", "Big words piled on top of each other", "reveal", font="Anton", scale=1.45, limit=3,
+                    span=1.6, upper=True, bold=False, spacing=1, outline=1.3, shadow=4, stack=True),
+        CaptionLook("Underline Sweep", "Clean text, a colored line follows the voice", "words", font="Poppins SemiBold", limit=5,
+                    span=2.4, scale=1.0, bold=False, outline=0.7, shadow=2, extra="underline"),
+        CaptionLook("White Card", "Dark text on a white card, like a printed note", "line", font="Poppins SemiBold", limit=6,
+                    span=2.6, scale=0.9, bold=False, extra="paper", entry=r"\fad(70,70)"),
     )
 }
+
+
+SHIPPED_FONTS = {"Poppins Black", "Poppins SemiBold", "Bangers", "Permanent Marker", "Special Elite", "Bebas Neue", "Anton"}
 
 
 def ass_time(seconds: float) -> str:
@@ -106,7 +134,10 @@ def write_ass(
     rtl = bool(language_info(language).get("rtl"))
     vertical = height > width
     # Only plain Noto Sans languages can switch to a display font without losing letters.
-    font = look.font if look.font and base_font == "Noto Sans" else base_font
+    latin = all(ord(letter) < 0x250 or 0x2000 <= ord(letter) < 0x2070 for word in words for letter in word.word)
+    # The fonts in assets/fonts have no Cyrillic or Greek letters.
+    shipped = look.font in SHIPPED_FONTS
+    font = look.font if look.font and base_font == "Noto Sans" and (latin or not shipped) else base_font
     display = font != base_font
     fontsize = 78 if vertical else 58
     if "Nastaliq" in font:
@@ -133,6 +164,8 @@ def write_ass(
     if look.extra == "box":
         # Border style 4 is one bar behind the whole line, and the shadow size is its padding.
         border, outline, shadow, back = 4, 0, 16 if vertical else 12, "&H38101014"
+    elif look.extra == "paper":
+        border, outline, shadow, back, primary = 4, 0, (20 if vertical else 14) * (2 if "Nastaliq" in font else 1), "&H08FFFFFF", "&H00141414"
     pad = 12 if vertical else 9
 
     def style_line(name: str, colour: str, edge: str, kind: int, width_: float, shadow: float) -> str:
@@ -162,7 +195,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     strong = _emphasis_indexes(words, cues)
     shown = [w.model_copy(update={"word": w.word.upper()}) for w in words] if look.upper else words
-    events = _look_events(shown, look, rtl=rtl, vertical=vertical, highlight=highlight, strong=strong, sticker=None if display else _text_on(highlight_color), native=base_font != "Noto Sans")
+    events = _look_events(shown, look, rtl=rtl, vertical=vertical, highlight=highlight, strong=strong, sticker=None if display else _text_on(highlight_color), native=base_font != "Noto Sans",
+                          stack=look.stack and display)
 
     for cue in cues:
         if cue.chapter and chapters:
@@ -274,22 +308,23 @@ def _event(start: float, end: float, text: str, *, layer: int = 0) -> str:
     return f"Dialogue: {layer},{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{text}"
 
 
-def _runs(parts: list[str], *, rtl: bool) -> str:
+def _runs(parts: list[str], *, rtl: bool, gap: str = " ") -> str:
     # libass places tagged runs left to right, so RTL text needs its runs in visual order.
     kept = [part for part in parts if part]
-    return " ".join(reversed(kept) if rtl else kept)
+    return gap.join(reversed(kept) if rtl else kept)
 
 
 def _look_events(
     words: list[WordTiming], look: CaptionLook, *, rtl: bool, vertical: bool, highlight: str, strong: set[int],
-    sticker: str | None = None, native: bool = False,
+    sticker: str | None = None, native: bool = False, stack: bool = False,
 ) -> list[str]:
     """sticker: text colour for a rounded highlight, used where a letter-by-letter box would look jagged.
 
     native: the language has its own script. Its words are short, so more of them fit and whole phrases stay together.
     """
     limit, span, max_chars = look.limit, look.span, None
-    if native and look.mode in {"words", "reveal"}:
+    gap = r"\N" if stack else " "
+    if native and look.mode in {"words", "reveal", "fade"}:
         # One line only: a right-to-left line made of coloured parts would wrap in the wrong order.
         limit, span, max_chars = 4, max(span, 2.4), (28 if rtl else 31) if vertical else 40
     if look.mode == "line" and vertical:
@@ -308,12 +343,29 @@ def _look_events(
             tags = f"{{{anchor}\\bord9\\blur11\\3c{highlight}&\\1a&HFF&}}"
             events.append(_event(begin, finish, tags + " ".join(tokens)))
 
+        if look.mode == "fade":
+            for layer in ("light", "text") if look.extra == "soft" else ("text",):
+                light = layer == "light"
+                parts = []
+                for offset, token in enumerate(tokens):
+                    at = int((words[start + offset].start - begin) * 1000)
+                    channel, shown = ("\\3a", "&H90&") if light else ("\\alpha", "&H00&")
+                    parts.append(f"{{{channel}&HFF&\\t({at},{at + 260},{channel}{shown})}}{token}")
+                lead = "\\1a&HFF&\\shad0\\bord4\\blur7\\3c&HFFFFFF&\\fad(0,120)" if light else "\\fad(0,120)"
+                events.append(_event(begin, finish, f"{{{anchor}{lead}}}" + _runs(parts, rtl=rtl), layer=0 if light else 1))
+            continue
+
         if look.mode in {"line", "single"}:
             tags = f"{{{anchor}{look.entry}}}" if anchor or look.entry else ""
             if look.mode == "single":
-                colour = f"{{\\c{highlight}&}}" if start in strong or start % 3 == 2 else ""
+                if look.cycle:
+                    turn = start % (len(look.cycle) + 1)
+                    shade = ass_color(look.cycle[turn - 1]) if turn else highlight
+                    colour = f"{{\\c{shade}&}}"
+                else:
+                    colour = f"{{\\c{highlight}&}}" if start in strong or start % 3 == 2 else ""
                 text = colour + tokens[0]
-            elif rtl or look.extra == "box":
+            elif rtl or look.extra in {"box", "paper"}:
                 # Colour tags would split a right-to-left line, or cut the bar into pieces.
                 text = " ".join(tokens)
             else:
@@ -329,7 +381,7 @@ def _look_events(
             end = words[active + 1].start if active + 1 < stop else finish
             if end - words[active].start < 0.02:
                 continue
-            before, after = " ".join(tokens[:offset]), " ".join(tokens[offset + 1 :])
+            before, after = gap.join(tokens[:offset]), gap.join(tokens[offset + 1 :])
             if look.extra == "pill" and sticker:
                 # The coloured shape goes on its own layer, under the words, so it never covers a neighbour.
                 size = 20 if vertical else 14
@@ -343,6 +395,8 @@ def _look_events(
                 spoken = f"{{\\bord0\\shad0\\c{sticker}&}}{token}{{\\rDefault}}"
             elif look.extra == "pill":
                 spoken = f"{{\\rPill}}{token}{{\\rDefault}}"
+            elif look.extra == "underline":
+                spoken = f"{{\\u1\\c{highlight}&}}{token}{{\\u0\\c&H00FFFFFF&}}"
             else:
                 grow = r"\fscx108\fscy108" if active in strong and not look.entry else ""
                 reset = r"\fscx100\fscy100" if grow else ""
@@ -353,6 +407,6 @@ def _look_events(
             entry = look.entry if offset == 0 else ""
             tags = f"{{{anchor}{entry}}}" if anchor or entry else ""
             events.append(
-                _event(words[active].start, end, tags + _runs([before, spoken, after], rtl=rtl), layer=1 if look.extra == "glow" or (look.extra == "pill" and sticker) else 0)
+                _event(words[active].start, end, tags + _runs([before, spoken, after], rtl=rtl, gap=gap), layer=1 if look.extra == "glow" or (look.extra == "pill" and sticker) else 0)
             )
     return events

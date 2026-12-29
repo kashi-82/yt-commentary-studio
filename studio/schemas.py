@@ -8,7 +8,18 @@ from pydantic import BaseModel, Field, field_validator
 
 
 OutputFormat = Literal["long", "shorts", "both"]
-CommentaryStyle = Literal["Documentary", "Storytelling", "Explainer", "High-Retention Hook"]
+CommentaryStyle = Literal[
+    "Documentary",
+    "Storytelling",
+    "Explainer",
+    "High-Retention Hook",
+    "Movie Recap",
+    "Funny Reaction",
+    "Mystery",
+    "Expert Breakdown",
+    "News Report",
+    "Motivational",
+]
 # Beyond this range the voices start to slur or drag.
 VoiceSpeed = Annotated[float, Field(ge=0.75, le=1.5)]
 CaptionStyle = Literal[
@@ -21,6 +32,15 @@ CaptionStyle = Literal[
     "Neon Glow",
     "Subtitle Bar",
     "Cinematic Serif",
+    "Color Switch",
+    "Soft Glow Capitals",
+    "Comic Burst",
+    "Marker Note",
+    "Typewriter",
+    "Headline Condensed",
+    "Stacked Impact",
+    "Underline Sweep",
+    "White Card",
 ]
 EditTemplate = Literal[
     "Auto",
@@ -32,6 +52,23 @@ EditTemplate = Literal[
     "Dark Mystery",
     "Satisfying Flow",
     "Retro Film",
+    "Movie Band",
+    "Night Cinema",
+    "Suspense File",
+    "Poster Frame",
+    "Color Punch",
+    "Arrow Reaction",
+    "News Desk",
+    "Hot Take",
+    "Nature Epic",
+    "Archive Story",
+    "Clean Report",
+    "Workshop Close-up",
+    "Step Notes",
+]
+VoiceMood = Literal[
+    "Auto", "documentary", "warm", "cheerful", "excited", "calm", "serious", "dramatic", "wry", "tender", "sad",
+    "frightened", "whispering",
 ]
 
 
@@ -83,6 +120,7 @@ class EditCue(BaseModel):
     emphasis: list[str] = Field(default_factory=list)
     chapter: str | None = None
     lower_third: str | None = None
+    note: str | None = None  # A short fact shown on screen while the line is spoken.
     word_count: int = 0
 
 
@@ -98,6 +136,7 @@ class ScriptPackage(BaseModel):
     cues: list[EditCue] = Field(default_factory=list)
     hook_options: list[str] = Field(default_factory=list)
     thumbnail_texts: list[str] = Field(default_factory=list)
+    shape: str = ""  # The order the story is told in, see variety.SHAPES.
 
 
 class ScriptBrief(BaseModel):
@@ -124,6 +163,8 @@ class PreviewRequest(BaseModel):
     voice_id: str
     text: str | None = None
     speed: VoiceSpeed = 1.0
+    mood: VoiceMood = "Auto"
+    style: CommentaryStyle = "Documentary"
 
 
 class JobOptions(BaseModel):
@@ -150,6 +191,17 @@ class JobOptions(BaseModel):
     voice_speed: VoiceSpeed = 1.0
     caption_color: str = Field(default="#FFD700", pattern=r"^#[0-9A-Fa-f]{6}$")
     source_rights: str = ""
+    voice_mood: VoiceMood = "Auto"
+    # A new angle, script shape and look for every video, chosen against the ones made before.
+    vary: bool = True
+    # Best uses the larger language model. It is slower, and its facts and wording are clearly better.
+    script_quality: Literal["Best", "Fast"] = "Best"
+    marker: Literal["Auto", "Off", "Circle", "Arrow"] = "Auto"
+    headline: Literal["Auto", "Off", "On"] = "Auto"
+    notes: bool = False
+    credit: str = Field(default="", max_length=60)
+    watermark: str = Field(default="", max_length=30)
+    voice_note: bool = False
     brief: ScriptBrief = Field(default_factory=ScriptBrief)
 
     @field_validator("languages")
@@ -176,6 +228,9 @@ class JobRecord(BaseModel):
     error: str | None = None
     created_at: float = 0.0
     updated_at: float = 0.0
+    # A busy site is tried again at this time, without the user.
+    retry_at: float = 0.0
+    tries: int = 0
     timings: dict[str, float] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     approved: bool = False

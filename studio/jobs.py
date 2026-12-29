@@ -13,10 +13,13 @@ from studio.cache import write_atomic
 from studio.config import settings
 from studio.commentary import retime_package
 from studio.ffmpeg_tools import JobCancelled, clear_cancel, request_cancel
+from studio.link_import import SiteBusy
 from studio.pipeline import ReviewNeeded, load_script, run_job, save_script, script_path
 from studio.schemas import JobOptions, JobRecord, ScriptEdit, ScriptPackage
 
 ACTIVE = {"queued", "running"}
+# Minutes to wait each time a site limits this connection. Longer every time, then the studio stops asking.
+RETRY_GAPS = (10, 30, 60, 120, 240)
 
 
 class JobStateError(RuntimeError):
@@ -80,7 +83,7 @@ class JobStore:
             elif self._running == job_id:
                 request_cancel()
                 self._update(job_id, message="Cancelling", log="Cancelling")
-            elif job.status == "review":
+            elif job.status in {"review", "waiting"}:
                 self._update(job_id, status="cancelled", stage="cancelled", message="Cancelled", log="Cancelled")
             else:
                 raise JobStateError("This job is not running.")
@@ -95,8 +98,16 @@ class JobStore:
             if new_script:
                 for language in job.options.languages:
                     script_path(job_id, language).unlink(missing_ok=True)
+                # Gives the new script another story shape than the old one.
+                (settings.jobs_dir / job_id / "variety.json").unlink(missing_ok=True)
                 fields["approved"] = False
-            self._enqueue(job_id, "Queued again", **fields)
+            self._enqueue(job_id, "Queued again", tries=0, **fields)
+
+    def give_source(self, job_id: str, path: Path, name: str) -> None:
+        """Continue a job whose link did not work with a file from the user."""
+        with self._lock:
+            self._idle(job_id)
+            self._enqueue(job_id, "Continuing with your file", source_path=str(path), source_name=name, tries=0)
 
     def approve(self, job_id: str) -> None:
         with self._lock:
@@ -158,7 +169,7 @@ class JobStore:
 
     def _enqueue(self, job_id: str, note: str, **fields) -> None:
         self._update(
-            job_id, status="queued", stage="queued", progress=0.0, message="Waiting to start", error=None, log=note, **fields
+            job_id, retry_at=0.0, status="queued", stage="queued", progress=0.0, message="Waiting to start", error=None, log=note, **fields
         )
         self._queue.append(job_id)
 
@@ -166,6 +177,10 @@ class JobStore:
         while not self._stop.is_set():
             job_id = None
             with self._lock:
+                now = time.time()
+                for job in self._jobs.values():
+                    if job.status == "waiting" and job.retry_at <= now:
+                        self._enqueue(job.id, "Trying the link again")
                 if self._queue:
                     job_id = self._queue.pop(0)
                     clear_cancel()
@@ -228,6 +243,15 @@ class JobStore:
             )
         except JobCancelled:
             self._update(job_id, status="cancelled", stage="cancelled", message="Cancelled", log="Cancelled")
+        except SiteBusy as exc:
+            tries = live.tries
+            if tries >= len(RETRY_GAPS):
+                note = f"{exc} The studio tried {tries + 1} times and stopped."
+                self._update(job_id, status="failed", stage="failed", message=note, error=note, log=note)
+                return
+            at = time.time() + RETRY_GAPS[tries] * 60
+            note = f"{str(exc).split('. ')[0]}. The studio tries again by itself at {time.strftime('%H:%M', time.localtime(at))}."
+            self._update(job_id, status="waiting", stage="waiting", message=note, error=None, log=note, retry_at=at, tries=tries + 1)
         except Exception as exc:
             self._update(
                 job_id,

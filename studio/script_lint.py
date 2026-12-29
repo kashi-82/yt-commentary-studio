@@ -98,6 +98,10 @@ def lint_lines(
     return found
 
 
+# A hook has to be over in two to three seconds.
+HOOK_WORDS = (5, 10)
+
+
 def score_hook(hook: str, language: str, *, extra_banned: list[str] | None = None) -> float:
     """Rank hook candidates: short, specific, concrete, and free of stock phrases."""
     words = hook.split()
@@ -105,19 +109,21 @@ def score_hook(hook: str, language: str, *, extra_banned: list[str] | None = Non
         return -100.0
     score = 10.0
     count = len(words)
-    if count < 6:
-        score -= 2
-    if count > 22:
-        score -= (count - 22) * 0.5
+    if count < HOOK_WORDS[0]:
+        score -= (HOOK_WORDS[0] - count) * 1.5
+    if count > HOOK_WORDS[1]:
+        score -= (count - HOOK_WORDS[1]) * 1.2
     if re.search(r"\d", hook):
         score += 1.5
-    if re.search(r"\b(?:but|until|because|instead|without|except|never|only|wrong)\b", hook, re.I):
+    if re.search(r"\b(?:but|until|because|instead|without|except|never|only|wrong|nobody|almost|still|not)\b", hook, re.I):
         score += 1.5
-    if re.search(r"\b(?:this|here)\b", hook, re.I):
+    if re.search(r"\b(?:this|here|these)\b", hook, re.I):
         score += 0.5
     if QUESTION.search(hook):
         score -= 1.0
     if "!" in hook:
         score -= 1.0
+    if re.match(r"(?:imagine|discover|learn|have you ever|did you know|see how|watch how|watch as|meet|ever wonder)", hook, re.I):
+        score -= 3.0
     score -= 4.0 * len(line_problems(hook, language, extra_banned=extra_banned))
     return score

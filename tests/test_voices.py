@@ -17,7 +17,7 @@ def test_catalog_loads_full_kokoro_and_edge_snapshot() -> None:
     assert data["counts"]["iso_languages"] >= 70
     assert data["counts"]["kokoro"] == 54
     assert data["counts"]["edge"] >= 300
-    assert data["counts"]["voices"] == data["counts"]["kokoro"] + data["counts"]["edge"]
+    assert data["counts"]["voices"] == data["counts"]["kokoro"] + data["counts"]["edge"] + data["counts"]["libra"]
     kokoro_ids = {
         voice["voice"]
         for items in data["voices"].values()
@@ -76,8 +76,11 @@ def test_voices_are_sorted_ultra_then_recommended_then_standard() -> None:
             native = [v["voice"].startswith(locale) for v in items]
             assert native == sorted(native, reverse=True), locale
             continue
-        assert ranks == sorted(ranks), locale
-        if any(voice["tier"] == "ultra" for voice in items):
+        # The first voice is the default, and Libra is only there to choose, so it never comes first when others exist.
+        if any(voice["engine"] != "libra" for voice in items):
+            assert items[0]["engine"] != "libra", locale
+        assert ranks[1:] == sorted(ranks[1:]), locale
+        if any(voice["tier"] == "ultra" and voice["engine"] != "libra" for voice in items):
             assert items[0]["tier"] == "ultra"
     payload = voices_payload()
     ranks = [order[voice["tier"]] for voice in payload["voices"]]

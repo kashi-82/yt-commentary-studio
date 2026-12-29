@@ -124,14 +124,6 @@ def test_cancel_kills_the_child_process() -> None:
     assert time.monotonic() - started < 5
 
 
-@pytest.fixture()
-def studio_dirs(tmp_path: Path, monkeypatch) -> Path:
-    for name in ("export_dir", "jobs_dir", "upload_dir"):
-        (tmp_path / name).mkdir()
-        monkeypatch.setattr(settings, name, tmp_path / name)
-    return tmp_path
-
-
 def test_review_edit_resume_and_cache(studio_dirs: Path, synthetic_video: Path) -> None:
     options = JobOptions(output_format="shorts", languages=["en"], voices={"en": "kokoro:af_heart"}, enable_vision=False,
                          review_script=True, reframe="smart", draft=True)

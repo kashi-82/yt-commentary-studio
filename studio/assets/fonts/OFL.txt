@@ -1,3 +1,7 @@
+Copyright 2020 The Anton Project Authors (https://github.com/googlefonts/AntonFont.git)
+Copyright 2010 The Bangers Project Authors (https://github.com/googlefonts/bangers)
+Copyright (c) 2010 by Dharma Type (Bebas Neue)
+Copyright 2020 The Poppins Project Authors (https://github.com/itfoundry/Poppins)
 Copyright 2018 The Noto Project Authors (github.com/googlei18n/noto-fonts)
 
 This Font Software is licensed under the SIL Open Font License,

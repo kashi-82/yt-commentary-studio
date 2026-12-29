@@ -123,6 +123,39 @@ KOKORO_LANG_BY_PREFIX = {
 }
 
 KOKORO_ISO = {item["iso"] for item in KOKORO_VOICES}
+
+# Libra TTS. Every voice speaks every one of these languages.
+LIBRA_LANGUAGES = {"en", "ur", "hi", "ar", "es", "fr", "de", "it", "pt", "ru", "id", "ja", "ko", "zh", "pa", "bn"}
+LIBRA_VOICES = {
+    "omar": "Male", "jon": "Male", "bob": "Male", "sam": "Male",
+    "nina": "Female", "sofia": "Female", "aliya": "Female", "maya": "Female",
+}
+# How a Libra voice delivers the lines, by commentary style.
+MOODS = (
+    "documentary", "warm", "cheerful", "excited", "calm", "serious", "dramatic", "wry", "tender", "sad", "frightened", "whispering"
+)
+STYLE_MOOD = {
+    "Documentary": "documentary",
+    "Storytelling": "warm",
+    "Explainer": "documentary",
+    "High-Retention Hook": "excited",
+    "Movie Recap": "dramatic",
+    "Funny Reaction": "wry",
+    "Mystery": "serious",
+    "Expert Breakdown": "documentary",
+    "News Report": "serious",
+    "Motivational": "dramatic",
+}
+
+
+def with_mood(voice_id: str, mood: str, style: str) -> str:
+    """Add the delivery to a Libra voice. The other engines have one way of speaking."""
+    if not voice_id.startswith("libra:") or "+" in voice_id:
+        return voice_id
+    chosen = STYLE_MOOD.get(style, "documentary") if mood == "Auto" else mood
+    return f"{voice_id}+{chosen}" if chosen in MOODS else voice_id
+
+
 RTL_ISO = {"ar", "ur", "fa", "he", "ps", "yi", "sd", "dv", "ug", "ckb"}
 
 TIER_ORDER = {"ultra": 0, "recommended": 1, "standard": 2}
@@ -436,7 +469,7 @@ def search_catalog(
         "voices": voices,
         "counts": {
             "languages": len(languages),
-            "voices": sum(len(v) for v in voices.values()),
+            "voices": len({item["id"] for items in voices.values() for item in items}),
         },
     }
 
@@ -561,6 +594,23 @@ def _build_catalog(edge_voices: list[dict[str, Any]]) -> dict[str, Any]:
             }
         )
 
+    for locale, info in languages.items():
+        if info["iso"] not in LIBRA_LANGUAGES:
+            continue
+        for name, gender in LIBRA_VOICES.items():
+            voices.setdefault(locale, []).append(
+                {
+                    "id": f"libra:{name}",
+                    "engine": "libra",
+                    "voice": name,
+                    "label": f"Libra {name.title()}",
+                    "gender": gender,
+                    "locale": locale,
+                    "country": info["country"],
+                    "language_name": info["language_name"],
+                }
+            )
+
     for locale, items in list(voices.items()):
         edge = [v for v in items if v["engine"] != "kokoro"]
         merged = [_decorate_voice(v) for v in (kokoro_by_locale.get(locale, []) + edge)]
@@ -568,6 +618,10 @@ def _build_catalog(edge_voices: list[dict[str, Any]]) -> dict[str, Any]:
         if locale in MULTILINGUAL_FOR:
             # The first voice is the default, so native speakers lead. The multilingual ones are there to choose from.
             voices[locale].sort(key=lambda voice: not voice["voice"].startswith(locale))
+
+        # Libra is slower and takes a download on first use, so it is a choice and not the default.
+        first = next((i for i, voice in enumerate(voices[locale]) if voice["engine"] != "libra"), 0)
+        voices[locale].insert(0, voices[locale].pop(first))
 
     ordered = sorted(
         languages.values(),
@@ -586,7 +640,8 @@ def _build_catalog(edge_voices: list[dict[str, Any]]) -> dict[str, Any]:
         "counts": {
             "languages": len(ordered),
             "iso_languages": len({item["iso"] for item in ordered}),
-            "voices": kokoro_count + edge_count,
+            "voices": kokoro_count + edge_count + len(LIBRA_VOICES),
+            "libra": len(LIBRA_VOICES),
             "kokoro": kokoro_count,
             "edge": edge_count,
         },
@@ -596,6 +651,8 @@ def _build_catalog(edge_voices: list[dict[str, Any]]) -> dict[str, Any]:
 
 def classify_voice(engine: str, voice: str) -> tuple[str, str]:
     name = voice or ""
+    if engine == "libra":
+        return "ultra", TIER_BADGE["ultra"]
     if engine == "kokoro":
         if name in ULTRA_KOKORO:
             return "ultra", TIER_BADGE["ultra"]
@@ -639,10 +696,12 @@ def _decorate_voice(voice: dict[str, Any]) -> dict[str, Any]:
 def _display_label(voice: dict[str, Any]) -> str:
     badge = voice.get("badge") or ""
     gender = str(voice.get("gender") or "unknown").title()
-    engine = "Kokoro" if voice.get("engine") == "kokoro" else "Edge"
+    engine = {"kokoro": "Kokoro", "libra": "Libra, on this PC"}.get(str(voice.get("engine")), "Edge")
     tier_label = TIER_LABEL.get(str(voice.get("tier") or "standard"), "Standard")
     raw = str(voice.get("voice") or "")
-    if voice.get("engine") == "kokoro":
+    if voice.get("engine") == "libra":
+        pretty = raw.title()
+    elif voice.get("engine") == "kokoro":
         pretty = raw.split("_", 1)[-1].replace("_", " ").title()
     else:
         pretty = raw.split("-")[-1].replace("MultilingualNeural", " Multilingual").replace("Neural", "").strip()
@@ -655,7 +714,7 @@ def _sort_voices(voices: list[dict[str, Any]]) -> list[dict[str, Any]]:
         voices,
         key=lambda item: (
             TIER_ORDER.get(str(item.get("tier") or "standard"), 9),
-            0 if item.get("engine") == "kokoro" else 1,
+            {"kokoro": 0, "edge": 1}.get(str(item.get("engine")), 2),
             str(item.get("display_label") or item.get("label") or ""),
         ),
     )
@@ -672,7 +731,7 @@ def voices_payload(*, refresh: bool = False) -> dict[str, Any]:
         "voices": flat,
         "by_language": data["voices"],
         "languages": data["languages"],
-        "counts": data["counts"],
+        "counts": {**data["counts"], "voices": len(flat)},
         "pinned": data["pinned"],
         "source": data["source"],
         "legend": {

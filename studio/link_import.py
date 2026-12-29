@@ -29,6 +29,10 @@ class LinkError(RuntimeError):
     """The link cannot be used, in words the user can act on."""
 
 
+class SiteBusy(LinkError):
+    """The site limits this connection for now. The same link can work later."""
+
+
 def clean_link(value: str) -> str:
     """Return a usable public web address or raise LinkError."""
     link = value.strip()
@@ -114,12 +118,23 @@ def download(link: str, folder: Path, log: LogFn) -> tuple[Path, str]:
         raise
     except DownloadError as exc:
         raise_if_cancelled()
-        raise LinkError(explain(str(exc), link)) from exc
+        kind = SiteBusy if is_busy(str(exc)) or is_offline(str(exc)) else LinkError
+        raise kind(explain(str(exc), link)) from exc
     files = [path for path in folder.glob("source.*") if path.suffix.lower() in VIDEO_TYPES]
     if not files:
         raise LinkError("This link has no video that the studio can use.")
     title = " ".join(str(info.get("title") or "").split())[:120]
     return max(files, key=lambda path: path.stat().st_size), title or site_name(link)
+
+
+def is_busy(message: str) -> bool:
+    low = message.lower()
+    return "not a bot" in low or "429" in low
+
+
+def is_offline(message: str) -> bool:
+    """The PC had no internet for a moment, for example right after it woke up."""
+    return any(word in message.lower() for word in ("getaddrinfo", "timed out", "failed to resolve", "connection reset"))
 
 
 def explain(message: str, link: str) -> str:
@@ -129,7 +144,7 @@ def explain(message: str, link: str) -> str:
     site = site_name(link)
     if "drm" in low:
         return f"{site} protects this video, so it cannot be downloaded."
-    if "not a bot" in low or "429" in low:
+    if is_busy(text):
         return f"{site} is limiting downloads from this internet connection right now. Try again later, or import the file."
     if "ip address is blocked" in low:
         return f"{site} does not allow this video on this internet connection. Try another link, or import the file."
@@ -142,5 +157,5 @@ def explain(message: str, link: str) -> str:
     if any(word in low for word in ("unavailable", "removed", "404", "not available", "does not exist")):
         return f"This video is not available on {site}. It may be deleted or blocked in your country."
     if any(word in low for word in ("getaddrinfo", "timed out", "connection", "resolve")):
-        return f"Could not reach {site}. Check the internet connection and continue the job."
+        return f"Could not reach {site}. Check the internet connection."
     return f"The download from {site} failed: {text.splitlines()[0][:200] if text else 'unknown error'}. {UPDATE_HINT}"

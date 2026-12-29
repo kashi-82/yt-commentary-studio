@@ -18,8 +18,8 @@ This Phase 1 MVP is built for:
 
 1. Import a local video, or paste a link and the studio downloads it.
 2. Transcribe speech, detect scene cuts, and optionally strip original narration with Demucs while keeping ambience.
-3. Describe keyframes and write the script with Ollama `qwen3.5:4b` (Apache 2.0). The script is planned in English, then `gemma4:12b-it-qat` (Apache 2.0, about 7 GB) retells and proofreads it in each other language and writes the thumbnail words. It runs partly on the CPU, so allow about two minutes per language for a short clip and longer for long videos. Read non-English scripts before publishing.
-4. Speak the script with **all 54 Kokoro-82M voices** or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown lists the ultra-realistic voices and top picks first, and **Preview** auditions the selected voice.
+3. Describe keyframes and write the script with Ollama. `qwen3.5:4b` (Apache 2.0) looks at the frames. `gemma4:12b-it-qat` (Apache 2.0, about 7 GB) plans and writes the script in English, checks each line against the footage, retells it in each other language, and writes the thumbnail words. It runs partly on the CPU, so allow about four minutes for the script of a Short, two more for each extra language, and much longer for long videos. *Script writer: Fast* uses the small model instead: quicker, with weaker facts and hooks. Read non-English scripts before publishing.
+4. Speak the script with **all 54 Kokoro-82M voices** , **8 Libra voices** (Apache 2.0, on this PC, 16 languages, 12 ways of speaking), or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown lists the ultra-realistic voices and top picks first, and **Preview** auditions the selected voice.
 5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, per-shot 9:16 framing, ducked ambience, and ASS captions timed to the recorded voice.
 6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, `script.txt`, and three designed thumbnails for each format: `thumbnail_long_*.jpg` (1280x720) and `thumbnail_shorts_*.jpg` (1080x1920). Change their words under *Edit script*; that does not render the video again.
 
@@ -31,9 +31,13 @@ This Phase 1 MVP is built for:
 - **Edit later:** change a line in a finished job and render again. Only the changed line is recorded.
 - **Cancel and continue:** a cancelled or failed job continues from its last finished step.
 - **Presets:** save the options, voices, channel notes, banned phrases, and example scripts of each channel.
-- **Editing template:** eight looks that set the pace, zooms, transitions, color, frame and captions together, each with a playing sample. *Auto* lets the local model pick one from the footage. Captions and highlight color can still be changed after picking a template.
+- **Editing template:** 21 looks in four categories (Movie Explainer, Commentary, Documentary, Tutorial). Each sets the pace, zooms, transitions, color, frame, headline and captions together, with a playing sample. *Auto* picks one from the footage and the commentary style, and avoids the ones used last. Captions and highlight color can still be changed after picking a template.
+- **Every video different:** on by default. The studio remembers your last videos in `data/variety.json`. Each new one gets another of ten story shapes, a hook and wording that do not repeat them, and another version of the template (captions, colors, transitions).
+- **Before you upload:** every export lists how much of the video you talk over, the longest untouched stretch of source, how new the wording is, and whether you noted your rights. It is a checklist, not a guarantee. YouTube judges the whole channel, so read each script and add your own opinion.
+- **Editing options:** a red circle or arrow on the subject, an opening headline, facts on screen, a channel name, a source credit, and a line about the synthetic voice.
+- **When a link is refused:** the job waits and tries again by itself after 10, 30, 60, 120 and 240 minutes. *Use a file from this PC* continues the same job with a video you already have.
 - **Replace captions already in the video:** on by default. RapidOCR (Apache 2.0) finds text that keeps changing in one place, LaMa (Apache 2.0, about 200 MB, downloaded once) repaints the picture behind it, and your captions go in the same place. Logos, channel names and signs stay. It takes about seven seconds per second of video on a GTX 1660 SUPER, once per video. Behind moving crowds or fine patterns a soft patch can remain.
-- **Captions:** nine styles, chosen separately for Shorts and long-form. The page plays a sample of each one, drawn by the same renderer as the export, in your language and highlight color. The display fonts (Impact, Arial Black, Segoe UI Black, Bahnschrift, Georgia) come with Windows; other scripts such as Urdu and Hindi use the bundled Noto fonts.
+- **Captions:** 18 styles, chosen separately for Shorts and long-form. The page plays a sample of each one, drawn by the same renderer as the export, in your language and highlight color. The display fonts (Impact, Arial Black, Segoe UI Black, Bahnschrift, Georgia) come with Windows, and seven open-licensed ones are in `studio/assets/fonts`; other scripts such as Urdu and Hindi use the bundled Noto fonts.
 - **Voice speed:** 0.75x to 1.5x, for the export and for Preview. A new script gets more words for a faster voice so it still fills the video. You can also change the speed of a finished job under *Edit script*; that keeps the text, so the video gets shorter or longer.
 - **Draft:** a 30 fps render for checking the cut.
 - **Delete job:** removes the job, its uploaded copy, and working files. Exported videos stay.
@@ -68,6 +72,7 @@ The studio ships an offline Edge snapshot plus a live refresh path. `/api/catalo
 | --- | --- | --- |
 | English, Hindi, Spanish, French, Portuguese, Japanese, Chinese, Italian | Kokoro-82M when weights are installed | Fast, local, ~300 MB |
 | Urdu, Arabic, German, Turkish, and other Edge-only locales | Edge neural | Best free quality for these languages |
+| Libra (your choice, never the default) | Libra TTS in its own process | Expressive local voices, slower than Edge; downloaded once on first use |
 | Any language if Kokoro weights are missing | Edge, then offline fallback | Pipeline still finishes |
 
 Voice cloning (`XTTS-v2` / Chatterbox) is a reserved plug-in slot. Phase 1 keeps it disabled.

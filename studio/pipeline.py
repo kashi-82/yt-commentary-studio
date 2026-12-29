@@ -9,6 +9,7 @@ import json
 import shutil
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
@@ -16,6 +17,7 @@ from studio import cache, llm
 from studio.align import align_words
 from studio.analysis import analyze_source
 from studio.commentary import (
+    add_notes,
     build_commentary,
     build_fallback_cues,
     fallback_script,
@@ -30,18 +32,20 @@ from studio.link_import import download, site_name
 from studio.mastering import master_voice
 from studio.old_captions import Band, clean_in_own_process
 from studio.schemas import AnalysisResult, JobOptions, JobRecord, ScriptPackage
-from studio.templates import AUTO, TEMPLATES, Template, choose_template, get_template
+from studio.subject import find_subject
+from studio.templates import AUTO, TEMPLATES, Template, choose_template, get_template, variant
 from studio.thumbnails import make_thumbnails
 from studio.tts.router import TTSRouter
 from studio.voiceover import record_lines
-from studio.voices import default_voice_id, iso_of
-from studio.vram import vram_manager
+from studio.variety import Plan, plan_for, remember, save_plan, turn_for, upload_check
+from studio.voices import default_voice_id, iso_of, with_mood
+from studio.vram import unload_ollama, vram_manager
 
 ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
-SCRIPT_VERSION = 3
-RENDER_VERSION = 4
+SCRIPT_VERSION = 5
+RENDER_VERSION = 5
 THUMBNAIL_VERSION = 1
 
 
@@ -58,6 +62,7 @@ class _Run:
         self._amount = job.progress
         self.template: Template = TEMPLATES["Classic"]
         self.old_band: Band | None = None
+        self.plan: Plan | None = None
         job.timings = {}
         job.warnings = []
 
@@ -118,6 +123,9 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
     export_root.mkdir(parents=True, exist_ok=True)
     languages = options.languages or ["en"]
 
+    if options.vary:
+        run.plan = plan_for(job.id, work)
+
     folder = cache.analysis_dir(source, remove_vocals=options.remove_vocals)
     analysis = _analyze(run, source, folder, options)
     packages: dict[str, ScriptPackage] = {}
@@ -135,6 +143,7 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
             run.step("commentary", 0.34 + 0.16 * index / len(ordered), f"Stage 2 — writing {language} commentary")
             with run.timed("script"):
                 packages[language] = _script(run, analysis, language, options, packages)
+        _remember(run, packages[ordered[0]])
     vram_manager.release()
 
     if options.review_script and not job.approved:
@@ -179,17 +188,41 @@ def _source(run: _Run) -> Path:
 
 
 def _template(run: _Run, analysis: AnalysisResult, work: Path) -> Template:
-    options = run.job.options
+    """The chosen template, in a version that the latest videos did not use, with the user's own extras."""
+    options, plan = run.job.options, run.plan
     if options.template != AUTO:
-        return get_template(options.template)
-    note = work / "template.txt"
-    try:
-        # A retry keeps the first choice.
-        return TEMPLATES[note.read_text(encoding="utf-8")]
-    except (OSError, KeyError):
-        chosen = choose_template(analysis, style=options.style, log=run.log)
-        cache.write_atomic(note, chosen.name)
-        return chosen
+        template = get_template(options.template)
+    else:
+        note = work / "template.txt"
+        try:
+            # A retry keeps the first choice.
+            template = TEMPLATES[note.read_text(encoding="utf-8")]
+        except (OSError, KeyError):
+            template = choose_template(analysis, style=options.style, log=run.log, avoid=plan.templates if plan else ())
+            cache.write_atomic(note, template.name)
+    if plan:
+        if plan.template != template.name:
+            plan.template, plan.turn = template.name, turn_for(template.name, run.job.id)
+            save_plan(work, plan)
+        # Captions the user picked stay as they are.
+        template = variant(template, plan.turn, captions=options.template == AUTO)
+    changes: dict = {}
+    if options.marker != "Auto":
+        changes["marker"] = "" if options.marker == "Off" else options.marker.lower()
+    if options.headline == "Off":
+        changes["title"] = ""
+    elif options.headline == "On" and not template.title:
+        changes["title"] = "strip"
+    return replace(template, **changes)
+
+
+def _remember(run: _Run, package: ScriptPackage) -> None:
+    """Later videos are compared with this one."""
+    if run.plan:
+        remember(
+            run.job.id, shape=package.shape, hook=package.hook, title=package.title, script=package.script[:6000],
+            template=run.template.name, style=run.job.options.style,
+        )
 
 
 def _without_old_captions(run: _Run, source: Path, folder: Path) -> Path:
@@ -250,8 +283,11 @@ def _script(
         options.brief.model_dump(),
         settings.ollama_script_model,
         llm.language_model(),
+        options.script_quality,
         # Left out at normal speed, so scripts written before this option are still reused.
         *([] if options.voice_speed == 1.0 else [options.voice_speed]),
+        run.plan and [run.plan.shapes, run.plan.hooks],
+        options.notes,
     )
     saved = load_script(run.job.id, language)
     if saved and _script_key(run.job.id, language) in {key, "edited"}:
@@ -275,6 +311,10 @@ def _script(
                 package.cues = package.cues or build_fallback_cues(analysis, package)
     if package is None:
         package = _write(run, analysis, language, options)
+    if options.notes and len(run.job.warnings) == before:
+        for cue in package.cues:
+            cue.note = None
+        add_notes(package, run.log)
     # A script written without the model should be replaced on the next retry.
     save_script(run.job.id, package, key=key if len(run.job.warnings) == before else "fallback")
     return package
@@ -288,8 +328,29 @@ def _write(run: _Run, analysis: AnalysisResult, language: str, options: JobOptio
         enable_vision=False,
         brief=options.brief,
         speed=options.voice_speed,
+        plan=run.plan,
+        quality=options.script_quality,
         log=run.log,
     )
+
+
+def _subject(run: _Run, video: Path, hint: str):
+    """Where the circle or arrow goes. No marker is drawn when the model is not sure."""
+    if not llm.ollama_ready():
+        run.log("The vision model is offline, so the opening has no marker")
+        return None
+    try:
+        found = find_subject(video, 0.9, hint)
+    except JobCancelled:
+        raise
+    except Exception as exc:
+        run.log(f"The marker was skipped: {exc}")
+        return None
+    finally:
+        vram_manager.release()
+        unload_ollama(settings.ollama_vision_model)
+    run.log(f"Marking the {found[1]} in the opening" if found else "Nothing clear enough to mark in the opening")
+    return found[0] if found else None
 
 
 def _produce(
@@ -307,11 +368,12 @@ def _produce(
     options = run.job.options
     language = package.language
     voice_id = options.voices.get(language) or default_voice_id(language)
+    voice_id = with_mood(voice_id, options.voice_mood, options.style)
 
     skip = {"languages", "voices", "review_script", "brief", "make_thumbnails"}
     template, automatic = run.template, options.template == AUTO
     band = run.old_band
-    key = cache.digest(RENDER_VERSION, template.name, band and band.middle,
+    key = cache.digest(RENDER_VERSION, repr(template), band and band.middle,
                        package.model_dump(exclude=set() if template.title == "open" else {"thumbnail_texts"}), voice_id, options.model_dump(exclude=skip))
     done_file = lang_dir / "rendered.json"
     finished = _finished_render(done_file, key)
@@ -383,12 +445,24 @@ def _produce(
             old_caption_center=band.middle if band else None,
             draft=options.draft,
             source_rights=options.source_rights,
+            find_subject=lambda video: _subject(run, video, f"{package.hook} ({package.title})"),
+            credit=options.credit.strip(),
+            watermark=options.watermark.strip(),
             log=run.log,
         )
     _thumbnails(run, source, analysis, package, export_dir, rendered)
+    meta_path = Path(rendered["metadata"])
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    extra = {
+        "description": _description(package, options),
+        "shape": package.shape,
+        "check": upload_check(package, meta.get("originality") or {}, run.plan, rights=options.source_rights),
+    }
+    cache.write_atomic(meta_path, json.dumps({**meta, **extra}, indent=2, ensure_ascii=False))
     rendered.update(
+        **extra,
         title=package.title,
-        description=package.description,
+        template=template.name,
         tags=package.tags,
         engine=synth.engine,
         voice=synth.voice,
@@ -396,6 +470,15 @@ def _produce(
     )
     cache.write_atomic(done_file, json.dumps({"key": key, "outputs": rendered}, ensure_ascii=False))
     return rendered
+
+
+def _description(package: ScriptPackage, options: JobOptions) -> str:
+    parts = [package.description]
+    if options.credit.strip():
+        parts.append(options.credit.strip())
+    if options.voice_note:
+        parts.append("The narration uses a synthetic voice. The script and the edit were made for this video.")
+    return "\n\n".join(parts)
 
 
 def _thumbnails(

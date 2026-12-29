@@ -13,7 +13,7 @@ from studio.ffmpeg_tools import escape_filter_path, run_ffmpeg
 from studio.schemas import EditCue, WordTiming
 from studio.voices import iso_of
 
-PREVIEW_VERSION = 2  # Raise it when the drawing in captions.py changes.
+PREVIEW_VERSION = 3  # Raise it when the drawing in captions.py changes.
 # The gallery asks for every style at once, and a render may be running too.
 _slots = Semaphore(3)
 SAMPLES = {

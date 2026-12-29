@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from studio import variety
 from studio.config import settings
 from studio.ffmpeg_tools import make_synthetic_video
 
@@ -26,6 +27,7 @@ def _own_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Mon
     for name in ("cache_dir", "presets_dir"):
         (root / name).mkdir()
         monkeypatch.setattr(settings, name, root / name)
+    monkeypatch.setattr(variety, "_file", lambda: root / "variety.json")
 
 
 @pytest.fixture()
@@ -38,3 +40,11 @@ def synthetic_video(tmp_path: Path) -> Path:
     dest = tmp_path / "source.mp4"
     make_synthetic_video(dest, duration=3.2, width=640, height=360, fps=24, with_audio=True)
     return dest
+
+
+@pytest.fixture()
+def studio_dirs(tmp_path: Path, monkeypatch) -> Path:
+    for name in ("export_dir", "jobs_dir", "upload_dir"):
+        (tmp_path / name).mkdir()
+        monkeypatch.setattr(settings, name, tmp_path / name)
+    return tmp_path

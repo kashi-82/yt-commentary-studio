@@ -45,6 +45,10 @@ def language_model() -> str:
     return wanted if wanted in installed_models() else settings.ollama_script_model
 
 
+def writer_model(quality: str) -> str:
+    return language_model() if quality == "Best" else settings.ollama_script_model
+
+
 def generate(
     model: str,
     prompt: str,
@@ -54,6 +58,7 @@ def generate(
     temperature: float = 0.7,
     num_ctx: int | None = None,
     num_predict: int = 1600,
+    repeat_penalty: float = 1.0,
 ) -> str:
     if num_ctx is None:
         num_ctx = LANGUAGE_CTX if model == settings.ollama_language_model else NUM_CTX
@@ -63,7 +68,8 @@ def generate(
         "stream": True,
         "think": False,
         "keep_alive": KEEP_ALIVE,
-        "options": {"temperature": temperature, "num_ctx": num_ctx, "num_predict": num_predict},
+        "options": {"temperature": temperature, "num_ctx": num_ctx, "num_predict": num_predict,
+                    "repeat_penalty": repeat_penalty},
     }
     if images:
         payload["images"] = [
@@ -93,11 +99,22 @@ def generate(
 
 
 def generate_json(model: str, prompt: str, schema: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    raw = generate(model, prompt, schema=schema, **kwargs)
-    data = extract_json(raw)
-    if data is None:
-        raise ValueError(f"{model} returned text that is not valid JSON")
-    return data
+    """A model sometimes gets stuck repeating itself or stops half-way, so a bad answer is asked for once more."""
+    problem = ""
+    for attempt in range(2):
+        if attempt:
+            kwargs = {**kwargs, "temperature": max(kwargs.get("temperature", 0.7), 0.5) + 0.2, "repeat_penalty": 1.1}
+        try:
+            data = extract_json(generate(model, prompt, schema=schema, **kwargs))
+        except RuntimeError as exc:
+            if "aborted" not in str(exc):
+                raise
+            problem = str(exc)
+            continue
+        if data is not None:
+            return data
+        problem = f"{model} returned text that is not valid JSON"
+    raise ValueError(problem)
 
 
 def extract_json(raw: str) -> dict[str, Any] | None:

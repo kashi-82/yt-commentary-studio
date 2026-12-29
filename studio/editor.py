@@ -27,7 +27,10 @@ from studio.hardware import EncoderChoice, detect_encoder
 from studio.mastering import mix_commentary
 from studio.reframe import crop_fraction, shot_centers, write_crop_commands
 from studio.schemas import EditCue, ScriptPackage, WordTiming
-from studio.templates import LIGHT_GRADE, TEMPLATES, Template, card_box, card_mask, card_position, overlay
+from studio.subject import Box, place_subject
+from studio.templates import (
+    ABOVE_BARS, LIGHT_GRADE, TEMPLATES, Template, card_box, card_mask, card_position, note_events, overlay
+)
 
 LogFn = Callable[[str], None]
 
@@ -69,6 +72,9 @@ def render_language_outputs(
     source_rights: str = "",
     template: Template = TEMPLATES["Classic"],
     old_caption_center: float | None = None,
+    find_subject: Callable[[Path], Box | None] | None = None,
+    credit: str = "",
+    watermark: str = "",
 ) -> dict[str, str]:
     log = log or (lambda _msg: None)
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -118,6 +124,7 @@ def render_language_outputs(
         spots = ", ".join(f"{start:.0f}s" for start, _ in frozen[:5])
         log(f"WARNING: the picture stands still for over 1.5 seconds at {spots}")
     shutil.rmtree(work_dir / "clips", ignore_errors=True)
+    subject = find_subject(visual) if template.marker and find_subject else None
 
     outputs: dict[str, str] = {}
     script_path = export_dir / "script.txt"
@@ -146,20 +153,33 @@ def render_language_outputs(
     stream = video_stream(source)
     src_w, src_h = int(stream.get("width") or 1920), int(stream.get("height") or 1080)
 
-    def caption_file(dest: Path, style: str, width: int, height: int) -> Path:
+    def caption_file(dest: Path, style: str, width: int, height: int, spot: Box | None) -> Path:
         center = old_caption_center
+        band = template.band and height > width
         if center is not None:
             if height > width and reframe == "blur":
                 # The whole picture sits in the middle of the tall frame.
                 shown = min(width / src_w, height / src_h) * src_h / height
                 center = 0.5 + (center - 0.5) * shown
-            if template.card:
+            if band:
+                center = 0.66
+            elif template.card:
                 center = card_position(center, width, height)
+            elif template.bars and width > height:
+                center = min(center, ABOVE_BARS)
+        elif band:
+            center = 0.66
         elif template.card:
             center = 0.755 if height > width else None
+        elif template.bars and width > height:
+            center = ABOVE_BARS
         styles, events = overlay(
             template, title=(package.thumbnail_texts or [""])[0] if template.title == "open" else package.title,
             language=package.language, width=width, height=height, duration=vo_duration, color=caption_color,
+            subject=spot, credit=credit, watermark=watermark,
+        )
+        note_styles, note_lines = note_events(
+            cues, language=package.language, width=width, height=height, color=caption_color
         )
         return write_ass(
             dest,
@@ -172,8 +192,8 @@ def render_language_outputs(
             highlight_color=caption_color,
             center=center,
             chapters=not (template.title == "stay" and height > width),
-            extra_styles=styles,
-            extra_events=events,
+            extra_styles=styles + note_styles,
+            extra_events=events + note_lines,
         )
 
     want_long = output_format in {"long", "both"}
@@ -182,7 +202,10 @@ def render_language_outputs(
     if want_long:
         lw = width_long or settings.longform_width
         lh = height_long or settings.longform_height
-        ass = caption_file(export_dir / "captions.ass", caption_style, lw, lh)
+        spot = place_subject(
+            subject, (src_w, src_h), (lw, lh), fit=True, pane=card_box(lw, lh) if template.card else None
+        ) if subject else None
+        ass = caption_file(export_dir / "captions.ass", caption_style, lw, lh, spot)
         long_path = export_dir / "long_16x9.mp4"
         log(f"Rendering long-form {lw}x{lh} with {encoder.video_codec}")
         render_format(
@@ -207,17 +230,25 @@ def render_language_outputs(
         sw = width_short or settings.shorts_width
         sh = height_short or settings.shorts_height
         name = "captions_shorts.ass" if want_long else "captions.ass"
-        ass_short = caption_file(export_dir / name, caption_style_shorts, sw, sh)
-        crop_script = None
+        crop_script, center = None, 0.5
+        pane = card_box(sw, sh, band=template.band) if template.band or template.card else None
+        # The band shows a wider part of the picture than the whole tall frame would.
+        crop_height = pane[3] if template.band else sh
         if reframe == "smart":
-            keep = crop_fraction(src_w, src_h, sw / sh)
+            keep = crop_fraction(src_w, src_h, sw / crop_height)
             if keep < 0.97:
                 log("Choosing the 9:16 framing for each shot")
-                scaled = max(int(round(src_w * sh / src_h / 2)) * 2, sw)
+                scaled = max(int(round(src_w * crop_height / src_h / 2)) * 2, sw)
                 centers = shot_centers(source, shots, keep=keep)
+                center = centers[0]
                 crop_script = write_crop_commands(
                     work_dir / "reframe.cmd", shots, centers, scaled_width=scaled, width=sw
                 )
+        spot = place_subject(
+            subject, (src_w, src_h), (sw, sh), fit=reframe == "blur" and not template.band, center=center, pane=pane,
+            band=template.band,
+        ) if subject else None
+        ass_short = caption_file(export_dir / name, caption_style_shorts, sw, sh, spot)
         short_path = export_dir / "short_9x16.mp4"
         log(f"Rendering Shorts {sw}x{sh} with {encoder.video_codec}")
         render_format(
@@ -232,6 +263,7 @@ def render_language_outputs(
             encoder=encoder,
             grade=grade,
             card=template.card,
+            band=template.band,
             reframe=reframe,
             crop_script=crop_script,
         )
@@ -654,6 +686,7 @@ def render_format(
     encoder: EncoderChoice,
     grade: str = LIGHT_GRADE,
     card: bool = False,
+    band: bool = False,
     fill: bool = False,
     reframe: str = "center",
     crop_script: Path | None = None,
@@ -663,7 +696,19 @@ def render_format(
     color = f"{grade}," if grade else ""
     # Color filters can leave RGB behind, and captions drawn on that come out grey instead of black and white.
     look = f"{color}fps={fps},setsar=1,format=yuv420p,{captions_at(ass_path)}"
-    if fill or (mode == "shorts" and reframe == "blur"):
+    if band:
+        _, band_y, _, band_h = card_box(width, height, band=True)
+        crop = (
+            f"sendcmd=f='{escape_filter_path(crop_script)}',scale=-2:{band_h},crop@reframe=w={width}:h={band_h}:x=(iw-ow)/2:y=0"
+            if crop_script else f"scale={width}:{band_h}:force_original_aspect_ratio=increase,crop={width}:{band_h}"
+        )
+        vf = (
+            f"split[back][front];[back]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},"
+            f"scale={width // 8}:-2,gblur=sigma=8,scale={width}:{height},eq=brightness=-0.12[backdrop];"
+            f"[front]{crop},format=yuva420p[pane];[2:v]format=gray[round];[pane][round]alphamerge[card];"
+            f"[backdrop][card]overlay=0:{band_y}"
+        )
+    elif fill or (mode == "shorts" and reframe == "blur"):
         vf = (
             f"split[a][b];[a]scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},scale={width // 4}:-2,gblur=sigma=12,scale={width}:{height},"
@@ -688,7 +733,9 @@ def render_format(
             f"scale={width}:{height}"
         )
     masks: list[str] = []
-    if card:
+    if band:
+        masks = ["-i", str(card_mask(dest.with_name("card_mask.png"), width, height, band=True))]
+    elif card:
         x, y, card_w, card_h = card_box(width, height)
         masks = ["-i", str(card_mask(dest.with_name("card_mask.png"), width, height))]
         vf += (
@@ -752,6 +799,7 @@ def render_format(
                 encoder=soft,
                 grade=grade,
                 card=card,
+                band=band,
                 fill=fill,
                 reframe=reframe,
                 crop_script=crop_script,

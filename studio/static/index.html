@@ -19,45 +19,31 @@
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3" /></symbol>
   </svg>
 
+  <header class="topbar">
+    <a class="brand" href="#top"><img src="/static/favicon.svg" alt="" width="30" height="30" /><span>Commentary Studio</span></a>
+    <div class="preset-row">
+      <select id="presetSelect" aria-label="Channel preset"><option value="">No preset</option></select>
+      <button type="button" class="ghost" id="presetSave">Save as preset</button>
+      <button type="button" class="ghost" id="presetDelete" hidden>Delete</button>
+    </div>
+    <div class="update-card" id="updateCard">
+      <button type="button" class="ghost" id="updateBtn">Check for updates</button>
+      <button type="button" class="ghost" popovertarget="systemInfo">System</button>
+    </div>
+  </header>
+  <div id="systemInfo" class="system" popover>
+    <div class="hw" id="hwCard">Checking hardware…</div>
+    <p id="revisionLabel">Checking version…</p>
+    <details id="updateChanges" hidden open><summary>What is new</summary><ul></ul></details>
+  </div>
+
   <div class="app">
-    <aside class="rail">
-      <a class="brand" href="#top"><img src="/static/favicon.svg" alt="" width="34" height="34" /><span>Commentary<br />Studio</span></a>
-      <nav id="sectionNav" aria-label="Sections">
-        <a href="#s-source"><svg><use href="#i-source" /></svg>Source</a>
-        <a href="#s-format"><svg><use href="#i-format" /></svg>Format</a>
-        <a href="#s-template"><svg><use href="#i-template" /></svg>Template</a>
-        <a href="#s-voices"><svg><use href="#i-voice" /></svg>Voices</a>
-        <a href="#s-captions"><svg><use href="#i-captions" /></svg>Captions</a>
-        <a href="#s-script"><svg><use href="#i-script" /></svg>Script</a>
-        <a href="#s-audio"><svg><use href="#i-audio" /></svg>Audio and picture</a>
-      </nav>
-      <div class="rail-foot">
-        <div class="hw" id="hwCard">Checking hardware…</div>
-        <div class="update-card" id="updateCard">
-          <p id="revisionLabel">Checking version…</p>
-          <details id="updateChanges" hidden><summary>A new version is ready</summary><ul></ul></details>
-          <button type="button" class="ghost" id="updateBtn">Check for updates</button>
-        </div>
-      </div>
-    </aside>
-
     <main id="top">
-      <header class="top">
-        <div>
-          <h1>New commentary video</h1>
-          <p class="lede">Runs on this PC, with no API cost.</p>
-        </div>
-        <div class="preset-row">
-          <select id="presetSelect" aria-label="Channel preset"><option value="">No preset</option></select>
-          <button type="button" class="ghost" id="presetSave">Save as preset</button>
-          <button type="button" class="ghost" id="presetDelete" disabled>Delete</button>
-        </div>
-      </header>
-
+      <h1 class="visually-hidden">New commentary video</h1>
       <form id="jobForm">
         <section class="block" id="s-source">
           <div class="block-head">
-            <h2>Source</h2>
+            <h2>1. Add your video</h2>
             <div class="segment" id="sourceMode" role="group" aria-label="Video source">
               <button type="button" data-mode="file" class="active" aria-pressed="true">Import files</button>
               <button type="button" data-mode="link" aria-pressed="false">Paste links</button>
@@ -77,136 +63,41 @@
             <span id="fileName">MP4, MOV, MKV or WEBM. Each video becomes its own job.</span>
           </label>
           <ul class="files" id="fileList" hidden></ul>
-          <label>Source rights note
-            <input type="text" id="sourceRights" placeholder="Own footage, license, or permission" />
-          </label>
         </section>
 
         <section class="block" id="s-format">
-          <h2>Format</h2>
+          <h2>2. Choose the format</h2>
           <div class="formats" id="formatChips" role="radiogroup" aria-label="Output format">
             <label><input type="radio" name="format" value="long" /><i class="shape wide"></i><b>Long-form</b><small>16:9</small></label>
             <label><input type="radio" name="format" value="shorts" /><i class="shape tall"></i><b>Shorts</b><small>9:16</small></label>
             <label><input type="radio" name="format" value="both" checked /><span class="shapes"><i class="shape wide"></i><i class="shape tall"></i></span><b>Both</b><small>Two files</small></label>
           </div>
-          <div class="row">
-            <label>Shorts framing
-              <select id="reframe">
-                <option value="smart">Follow the action</option>
-                <option value="center">Center crop</option>
-                <option value="blur">Full frame on blurred background</option>
-              </select>
-            </label>
-            <label>Frame rate
-              <select id="fps">
-                <option value="60">60 fps</option>
-                <option value="30">30 fps</option>
-              </select>
-            </label>
-          </div>
-          <div class="switches">
-            <label class="switch"><input type="checkbox" id="draft" /><span>Fast draft<small>30 fps and lower quality, for a quick check</small></span></label>
-            <label class="switch"><input type="checkbox" id="thumbnails" checked /><span>Thumbnails<small>Three designs for each format and language</small></span></label>
-          </div>
         </section>
 
-        <section class="block" id="s-template">
-          <div class="block-head"><h2>Editing template</h2><p class="hint">Sets the pace, transitions, color and captions</p></div>
-          <div class="looks templates" id="templateList" role="radiogroup" aria-label="Editing template"></div>
-        </section>
-
-        <section class="block" id="s-voices">
-          <div class="block-head"><h2>Languages and voices</h2><p class="hint" id="catalogStats">Loading voices…</p></div>
-          <div class="selected-voices" id="selectedVoices"></div>
-          <audio id="previewAudio" controls hidden></audio>
-          <label class="speed">Voice speed <output id="voiceSpeedLabel" for="voiceSpeed">1.00x</output>
-            <input type="range" id="voiceSpeed" min="0.75" max="1.5" step="0.05" value="1" />
-            <span class="ticks" aria-hidden="true"><i>Slower</i><i>Normal</i><i>Faster</i></span>
-          </label>
-          <div class="pinned-row" id="pinnedRow" role="group" aria-label="Quick languages"></div>
-          <details class="finder">
-            <summary>Browse all languages and voices</summary>
-            <div class="catalog-tools">
-              <input type="search" id="voiceSearch" aria-label="Search voices" placeholder="Search language, country or voice" />
-              <select id="engineFilter" aria-label="Voice engine">
-                <option value="">All engines</option>
-                <option value="kokoro">Kokoro (on this PC)</option>
-                <option value="edge">Edge (online)</option>
-              </select>
-            </div>
-            <div class="filter-pills">
-              <div class="segment" id="genderPills" role="group" aria-label="Gender filter">
-                <button type="button" class="gender-pill active" data-gender="">All</button>
-                <button type="button" class="gender-pill" data-gender="male">Male</button>
-                <button type="button" class="gender-pill" data-gender="female">Female</button>
-              </div>
-              <label class="check"><input type="checkbox" id="topOnly" /> Best voices only</label>
-              <label class="check"><input type="checkbox" id="pinnedOnly" /> Quick languages only</label>
-            </div>
-            <input type="hidden" id="genderFilter" value="" />
-            <div class="lang-list" id="langGrid"></div>
-          </details>
-        </section>
-
-        <section class="block" id="s-captions">
-          <div class="block-head">
-            <h2>Captions</h2>
-            <div class="segment" id="captionTarget" role="group" aria-label="Captions for">
-              <button type="button" data-target="shorts" class="active">Shorts</button>
-              <button type="button" data-target="long">Long-form</button>
-            </div>
+        <section class="block" id="s-style">
+          <h2>3. Style it</h2>
+          <div class="tiles">
+            <button type="button" class="tile" data-open="d-template">
+              <svg><use href="#i-template" /></svg>
+              <span><small>Editing template</small><b id="tileTemplate">…</b><em id="tileTemplateNote"></em></span>
+            </button>
+            <button type="button" class="tile" data-open="d-captions">
+              <svg><use href="#i-captions" /></svg>
+              <span><small>Captions</small><b id="tileCaptions">…</b><em id="tileCaptionsNote"></em></span>
+            </button>
+            <button type="button" class="tile" data-open="d-voices">
+              <svg><use href="#i-voice" /></svg>
+              <span><small>Language and voice</small><b id="tileVoices">…</b><em id="tileVoicesNote"></em></span>
+            </button>
+            <button type="button" class="tile" data-open="d-script">
+              <svg><use href="#i-script" /></svg>
+              <span><small>Commentary</small><b id="tileScript">…</b><em id="tileScriptNote"></em></span>
+            </button>
+            <button type="button" class="tile" data-open="d-editing">
+              <svg><use href="#i-audio" /></svg>
+              <span><small>Editing options</small><b id="tileEditing">…</b><em id="tileEditingNote"></em></span>
+            </button>
           </div>
-          <label class="switch"><input type="checkbox" id="replaceOld" checked /><span>Replace captions already in the video<small>Removes the old ones, rebuilds the picture behind them and puts yours in the same place. Logos and channel names stay</small></span></label>
-          <div class="caption-tools">
-            <div class="swatches" id="swatches" role="group" aria-label="Highlight color"></div>
-            <label class="custom-color">Custom <input type="color" id="captionColor" value="#ffd700" /></label>
-            <label class="inline">Preview in <select id="captionLanguage"></select></label>
-          </div>
-          <div class="caption-stage">
-            <figure class="frame" id="captionFrame"><video id="captionFull" muted loop playsinline></video><figcaption id="captionNote"></figcaption></figure>
-            <div class="looks" id="captionLooks" role="radiogroup" aria-label="Caption style"></div>
-          </div>
-        </section>
-
-        <section class="block" id="s-script">
-          <h2>Script</h2>
-          <label>Commentary style
-            <select id="style">
-              <option>Documentary</option>
-              <option>Storytelling</option>
-              <option>Explainer</option>
-              <option>High-Retention Hook</option>
-            </select>
-          </label>
-          <div class="switches">
-            <label class="switch"><input type="checkbox" id="reviewScript" /><span>Review before recording<small>Stops after the script so you can edit it</small></span></label>
-            <label class="switch"><input type="checkbox" id="vision" checked /><span>Look at the footage<small>A local vision model describes each scene</small></span></label>
-          </div>
-          <details>
-            <summary>Channel voice for the script</summary>
-            <label>Channel notes
-              <textarea id="channelNotes" rows="3" placeholder="Who watches, the tone, what you always or never do"></textarea>
-            </label>
-            <label>Banned phrases, one per line
-              <textarea id="bannedPhrases" rows="2"></textarea>
-            </label>
-            <label>Example scripts you like, separated by a line with ---
-              <textarea id="exampleScripts" rows="4"></textarea>
-            </label>
-          </details>
-        </section>
-
-        <section class="block" id="s-audio">
-          <h2>Audio and picture</h2>
-          <div class="switches">
-            <label class="switch"><input type="checkbox" id="removeVocals" checked /><span>Remove the original narration<small>Keeps the background sound</small></span></label>
-            <label class="switch"><input type="checkbox" id="duck" checked /><span>Lower the background under the voice<small>Your commentary stays clear</small></span></label>
-            <label class="switch"><input type="checkbox" id="cinematicColor" checked /><span>Cinematic color<small>A light grade on the footage</small></span></label>
-            <label class="switch"><input type="checkbox" id="transitionSfx" checked /><span>Transition sounds<small>A soft whoosh between scenes</small></span></label>
-          </div>
-          <label>Background music, optional
-            <input type="file" id="music" accept="audio/*" />
-          </label>
         </section>
 
         <div class="render-bar">
@@ -219,7 +110,7 @@
     <aside class="side" aria-label="Jobs and exports">
       <section class="job">
         <h2>Current job</h2>
-        <div id="jobEmpty" class="empty">Nothing is rendering. Add a video and press Render video.</div>
+        <div id="jobEmpty" class="empty">Nothing is rendering yet.</div>
         <div id="jobLive" hidden>
           <p class="job-name" id="jobName"></p>
           <div class="progress-meta">
@@ -250,7 +141,177 @@
     </aside>
   </div>
 
+  <dialog id="d-template" class="sheet wide" aria-labelledby="d-template-title">
+    <header class="sheet-head"><div><h2 id="d-template-title">Editing templates</h2><p class="hint">Each one sets the pace, transitions, color and captions</p></div><button type="button" class="icon-btn" data-close aria-label="Close">×</button></header>
+    <div class="sheet-body">
+        <div class="tabs" id="templateTabs" role="group" aria-label="Template category"></div>
+        <div class="looks templates" id="templateList" role="radiogroup" aria-label="Editing template"></div>
+    </div>
+    <footer class="sheet-foot"><p><span id="templatePick"></span></p><button type="button" data-close>Done</button></footer>
+  </dialog>
+  <dialog id="d-captions" class="sheet wide" aria-labelledby="d-captions-title">
+    <header class="sheet-head"><div><h2 id="d-captions-title">Captions</h2><p class="hint">The preview shows them in your language</p></div><button type="button" class="icon-btn" data-close aria-label="Close">×</button></header>
+    <div class="sheet-body">
+        <div class="tool-row">
+          <div class="segment" id="captionTarget" role="group" aria-label="Captions for">
+            <button type="button" data-target="shorts" class="active">Shorts</button>
+            <button type="button" data-target="long">Long-form</button>
+          </div>
+        </div>
+        <div class="caption-tools">
+          <div class="swatches" id="swatches" role="group" aria-label="Highlight color"></div>
+          <label class="custom-color">Custom <input type="color" id="captionColor" value="#ffd700" /></label>
+          <label class="inline">Preview in <select id="captionLanguage"></select></label>
+        </div>
+        <div class="caption-stage">
+          <figure class="frame" id="captionFrame"><video id="captionFull" muted loop playsinline></video><figcaption id="captionNote"></figcaption></figure>
+          <div class="looks" id="captionLooks" role="radiogroup" aria-label="Caption style"></div>
+        </div>
+    </div>
+    <footer class="sheet-foot"><p></p><button type="button" data-close>Done</button></footer>
+  </dialog>
+  <dialog id="d-voices" class="sheet" aria-labelledby="d-voices-title">
+    <header class="sheet-head"><div><h2 id="d-voices-title">Language and voice</h2><p class="hint"><span id="catalogStats">Loading voices…</span></p></div><button type="button" class="icon-btn" data-close aria-label="Close">×</button></header>
+    <div class="sheet-body">
+        <div class="selected-voices" id="selectedVoices"></div>
+        <audio id="previewAudio" controls hidden></audio>
+        <label class="speed">Voice speed <output id="voiceSpeedLabel" for="voiceSpeed">1.00x</output>
+          <input type="range" id="voiceSpeed" min="0.75" max="1.5" step="0.05" value="1" />
+          <span class="ticks" aria-hidden="true"><i>Slower</i><i>Normal</i><i>Faster</i></span>
+        </label>
+        <label>How the Libra voices speak
+          <select id="voiceMood">
+            <option value="Auto">Match the commentary style</option>
+            <option value="documentary">Documentary</option><option value="warm">Warm</option><option value="cheerful">Cheerful</option>
+            <option value="excited">Excited</option><option value="calm">Calm</option><option value="serious">Serious</option>
+            <option value="dramatic">Dramatic</option><option value="wry">Dry humor</option><option value="tender">Tender</option>
+            <option value="sad">Sad</option><option value="frightened">Frightened</option><option value="whispering">Whispering</option>
+          </select>
+        </label>
+        <div class="pinned-row" id="pinnedRow" role="group" aria-label="Quick languages"></div>
+        <details class="finder">
+          <summary>Browse all languages and voices</summary>
+          <div class="catalog-tools">
+            <input type="search" id="voiceSearch" aria-label="Search voices" placeholder="Search language, country or voice" />
+            <select id="engineFilter" aria-label="Voice engine">
+              <option value="">All engines</option>
+              <option value="libra">Libra (on this PC, 16 languages)</option>
+              <option value="kokoro">Kokoro (on this PC)</option>
+              <option value="edge">Edge (online)</option>
+            </select>
+          </div>
+          <div class="filter-pills">
+            <div class="segment" id="genderPills" role="group" aria-label="Gender filter">
+              <button type="button" class="gender-pill active" data-gender="">All</button>
+              <button type="button" class="gender-pill" data-gender="male">Male</button>
+              <button type="button" class="gender-pill" data-gender="female">Female</button>
+            </div>
+            <label class="check"><input type="checkbox" id="topOnly" /> Best voices only</label>
+            <label class="check"><input type="checkbox" id="pinnedOnly" /> Quick languages only</label>
+          </div>
+          <input type="hidden" id="genderFilter" value="" />
+          <div class="lang-list" id="langGrid"></div>
+        </details>
+    </div>
+    <footer class="sheet-foot"><p></p><button type="button" data-close>Done</button></footer>
+  </dialog>
+  <dialog id="d-script" class="sheet" aria-labelledby="d-script-title">
+    <header class="sheet-head"><div><h2 id="d-script-title">Commentary</h2><p class="hint">How the story is told</p></div><button type="button" class="icon-btn" data-close aria-label="Close">×</button></header>
+    <div class="sheet-body">
+        <div class="style-list" id="styleList" role="radiogroup" aria-label="Commentary style"></div>
+        <div class="switches">
+          <label class="switch"><input type="checkbox" id="reviewScript" /><span>Review before recording<small>Stops after the script so you can edit it</small></span></label>
+          <label class="switch"><input type="checkbox" id="vision" checked /><span>Look at the footage<small>A local vision model describes each scene</small></span></label>
+        </div>
+        <label>Script writer
+          <select id="scriptQuality">
+            <option value="Best">Best: better facts and wording, about 4 minutes for a Short</option>
+            <option value="Fast">Fast: a simpler script in about 1 minute</option>
+          </select>
+        </label>
+        <details>
+          <summary>Channel voice for the script</summary>
+          <label>Channel notes
+            <textarea id="channelNotes" rows="3" placeholder="Who watches, the tone, what you always or never do"></textarea>
+          </label>
+          <label>Banned phrases, one per line
+            <textarea id="bannedPhrases" rows="2"></textarea>
+          </label>
+          <label>Example scripts you like, separated by a line with ---
+            <textarea id="exampleScripts" rows="4"></textarea>
+          </label>
+        </details>
+    </div>
+    <footer class="sheet-foot"><p></p><button type="button" data-close>Done</button></footer>
+  </dialog>
+  <dialog id="d-editing" class="sheet" aria-labelledby="d-editing-title">
+    <header class="sheet-head"><div><h2 id="d-editing-title">Editing options</h2><p class="hint">The defaults are good for most videos</p></div><button type="button" class="icon-btn" data-close aria-label="Close">×</button></header>
+    <div class="sheet-body">
+        <h3>Original and safe to upload</h3>
+        <div class="switches">
+          <label class="switch"><input type="checkbox" id="vary" checked /><span>Make every video different<small>A new angle, story shape, hook and look, compared with your last videos</small></span></label>
+          <label class="switch"><input type="checkbox" id="voiceNote" /><span>Mention the synthetic voice<small>Adds one line to the description</small></span></label>
+        </div>
+        <div class="row">
+        <label>Source rights note
+          <input type="text" id="sourceRights" placeholder="Own footage, license, or permission" />
+        </label>
+        <label>Credit on screen
+          <input type="text" id="credit" maxlength="60" placeholder="Footage: channel name" />
+        </label>
+        </div>
+        <h3>On the picture</h3>
+        <div class="row">
+        <label>Point at the subject in the opening
+          <select id="marker"><option value="Auto">Let the template decide</option><option value="Circle">Red circle</option><option value="Arrow">Red arrow</option><option value="Off">No marker</option></select>
+        </label>
+        <label>Headline in the opening
+          <select id="headline"><option value="Auto">Let the template decide</option><option value="On">Show a headline</option><option value="Off">No headline</option></select>
+        </label>
+        <label>Channel name on the video
+          <input type="text" id="watermark" maxlength="30" placeholder="@yourchannel" />
+        </label>
+        </div>
+        <div class="switches">
+          <label class="switch"><input type="checkbox" id="notes" /><span>Facts on screen<small>Short notes with a size, name or rule while you talk</small></span></label>
+          <label class="switch"><input type="checkbox" id="replaceOld" checked /><span>Replace captions already in the video<small>Removes the old ones, rebuilds the picture behind them and puts yours there. Logos and channel names stay</small></span></label>
+        </div>
+        <h3>Sound and color</h3>
+        <div class="switches">
+          <label class="switch"><input type="checkbox" id="removeVocals" checked /><span>Remove the original narration<small>Keeps the background sound</small></span></label>
+          <label class="switch"><input type="checkbox" id="duck" checked /><span>Lower the background under the voice<small>Your commentary stays clear</small></span></label>
+          <label class="switch"><input type="checkbox" id="cinematicColor" checked /><span>Cinematic color<small>A light grade on the footage</small></span></label>
+          <label class="switch"><input type="checkbox" id="transitionSfx" checked /><span>Transition sounds<small>A soft whoosh between scenes</small></span></label>
+        </div>
+        <label>Background music, optional
+          <input type="file" id="music" accept="audio/*" />
+        </label>
+        <h3>Output</h3>
+        <div class="row">
+          <label>Shorts framing
+            <select id="reframe">
+              <option value="smart">Follow the action</option>
+              <option value="center">Center crop</option>
+              <option value="blur">Full frame on blurred background</option>
+            </select>
+          </label>
+          <label>Frame rate
+            <select id="fps">
+              <option value="60">60 fps</option>
+              <option value="30">30 fps</option>
+            </select>
+          </label>
+        </div>
+        <div class="switches">
+          <label class="switch"><input type="checkbox" id="draft" /><span>Fast draft<small>30 fps and lower quality, for a quick check</small></span></label>
+          <label class="switch"><input type="checkbox" id="thumbnails" checked /><span>Thumbnails<small>Three designs for each format and language</small></span></label>
+        </div>
+    </div>
+    <footer class="sheet-foot"><p></p><button type="button" data-close>Done</button></footer>
+  </dialog>
+
   <dialog id="scriptEditor" class="script-editor" aria-label="Script editor"></dialog>
+  <input type="file" id="jobFile" accept="video/*" hidden />
   <dialog id="askDialog" class="ask"><form method="dialog">
     <p id="askText"></p>
     <input type="text" id="askInput" aria-labelledby="askText" />

@@ -23,7 +23,7 @@ from studio import __version__
 from studio.caption_preview import caption_preview
 from studio.captions import LOOKS
 from studio.template_preview import template_preview
-from studio.templates import TEMPLATES
+from studio.templates import CATEGORIES, TEMPLATES
 from studio.config import settings
 from studio.hardware import system_report
 from studio.cache import cache_size, clear_cache
@@ -32,7 +32,7 @@ from studio.link_import import VIDEO_TYPES, LinkError, clean_link, site_name
 from studio.presets import delete_preset, list_presets, save_preset
 from studio.schemas import CaptionStyle, EditTemplate, ChannelPreset, JobOptions, PreviewRequest, ScriptEdit
 from studio.script_lint import lint_lines
-from studio.voices import catalog, language_info, resolve_language, search_catalog, voices_payload
+from studio.voices import catalog, language_info, resolve_language, search_catalog, voices_payload, with_mood
 from studio.tts.router import TTSRouter
 from studio.updater import apply_update, current_revision, update_status
 from studio.vram import vram_manager
@@ -154,11 +154,14 @@ def templates() -> dict:
             {
                 "name": item.name,
                 "blurb": item.blurb,
+                "suits": item.suits,
+                "category": item.category,
                 "captions": {"shorts": item.captions_shorts, "long": item.captions_long},
                 "color": item.color,
             }
             for item in TEMPLATES.values()
-        ]
+        ],
+        "categories": list(CATEGORIES),
     }
 
 
@@ -174,7 +177,7 @@ def template_sample(name: EditTemplate, shape: Literal["shorts", "long"] = "shor
 @app.post("/api/preview")
 def preview_voice(payload: PreviewRequest) -> FileResponse:
     language = payload.language or "en-US"
-    voice_id = (payload.voice_id or "").strip()
+    voice_id = with_mood((payload.voice_id or "").strip(), payload.mood, payload.style)
     text = (payload.text or "").strip() or _preview_line(language)
     if not voice_id:
         raise HTTPException(400, "voice_id is required")
@@ -399,6 +402,32 @@ def cancel_job(job_id: str) -> dict:
 def retry_job(job_id: str, new_script: bool = False) -> dict:
     with _job_errors():
         store.retry(job_id, new_script=new_script)
+    return get_job(job_id)
+
+
+@app.post("/api/jobs/{job_id}/source")
+async def give_job_source(job_id: str, video: UploadFile = File(...)) -> dict:
+    """A file for a job whose link could not be downloaded."""
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    if job.status in {"queued", "running"}:
+        raise HTTPException(409, "Wait for this job to stop first.")
+    name = Path(video.filename or "").name
+    if Path(name).suffix.lower() not in VIDEO_TYPES:
+        raise HTTPException(400, "Choose a video file (mp4, mov, mkv, webm, avi).")
+    folder = settings.upload_dir / job_id
+    folder.mkdir(parents=True, exist_ok=True)
+    # Received under another name, so a broken upload never replaces a good file.
+    part = folder / f"part_{uuid.uuid4().hex[:8]}"
+    try:
+        await _receive(video, part)
+        dest = folder / name
+        part.replace(dest)
+    finally:
+        part.unlink(missing_ok=True)
+    with _job_errors():
+        store.give_source(job_id, dest, name)
     return get_job(job_id)
 
 

@@ -12,6 +12,7 @@ from studio.config import settings
 from studio.ffmpeg_tools import JobCancelled
 from studio.schemas import AnalysisResult, EditCue, SceneCut, ScriptBrief, ScriptPackage
 from studio.script_lint import SCRIPT_RANGES, lint_lines, score_hook
+from studio.variety import SHAPES, Plan, likeness, phrases, repeated_phrase
 from studio.voices import iso_of, language_info
 from studio.vram import unload_ollama, vram_manager
 
@@ -22,7 +23,17 @@ STYLE_GUIDE = {
     "Documentary": "measured, cinematic, authoritative, curious",
     "Storytelling": "narrative arc, emotional stakes, vivid sensory detail",
     "Explainer": "clear cause-and-effect, concrete examples, no jargon walls",
-    "High-Retention Hook": "pattern interrupts, open loops, punchy stakes every few seconds",
+    "High-Retention Hook": "quick and direct, spoken like a friend with news. A new surprise or reason every few seconds, "
+                           "and each answer opens the next question. Full sentences, never clipped fragments",
+    "Movie Recap": "a friend retelling a film scene: present tense, who wants what, what stands in the way, and the turn. "
+                   "Say what a look or a silence means. Call people by what is visible when no name is given",
+    "Funny Reaction": "dry, playful and quick. Tease the situation, never the person's looks. One small joke per moment, "
+                      "short sentences, comic understatement",
+    "Mystery": "quiet and tense. One clue at a time, facts before theories, and clear words for what is not known",
+    "Expert Breakdown": "a professional who has done this for years: names the technique, says what a beginner would miss, "
+                        "and judges the quality",
+    "News Report": "neutral and exact. The most important fact first, then who, what, where and why it matters. No opinions",
+    "Motivational": "warm and direct. The effort behind each step, one honest lesson from what happens, no empty slogans",
 }
 
 
@@ -34,6 +45,8 @@ def build_commentary(
     enable_vision: bool = True,
     brief: ScriptBrief | None = None,
     speed: float = 1.0,
+    plan: Plan | None = None,
+    quality: str = "Fast",
     log: LogFn | None = None,
 ) -> ScriptPackage:
     log = log or (lambda _msg: None)
@@ -42,7 +55,7 @@ def build_commentary(
         analysis.scenes = summarize_scenes(list(analysis.scenes), log=log)
 
     log(f"Writing {language} {style} script")
-    package = generate_script(analysis, language=language, style=style, brief=brief, speed=speed, log=log)
+    package = generate_script(analysis, language=language, style=style, brief=brief, speed=speed, plan=plan, quality=quality, log=log)
     if not package.cues:
         package.cues = build_fallback_cues(analysis, package)
     coverage = script_coverage(package, analysis, speed=speed)
@@ -234,6 +247,8 @@ def generate_script(
     style: str,
     brief: ScriptBrief | None = None,
     speed: float = 1.0,
+    plan: Plan | None = None,
+    quality: str = "Fast",
     log: LogFn | None = None,
 ) -> ScriptPackage:
     log = log or (lambda _msg: None)
@@ -241,16 +256,19 @@ def generate_script(
         # A model with nothing to go on invents a story, which is worse than a plain template.
         log("WARNING: nothing is known about this video (no scene descriptions and no speech); used a basic template script")
     elif _ollama_ready():
-        model = settings.ollama_script_model
-        try:
-            with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
-                return write_story(
-                    analysis, language=language, style=style, brief=brief or ScriptBrief(), speed=speed, log=log
-                )
-        except JobCancelled:
-            raise
-        except Exception as exc:
-            log(f"WARNING: script model failed ({exc}); used a basic template script instead")
+        for model in dict.fromkeys([llm.writer_model(quality), settings.ollama_script_model]):
+            try:
+                with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
+                    return write_story(
+                        analysis, language=language, style=style, brief=brief or ScriptBrief(), speed=speed,
+                        plan=plan, model=model, log=log,
+                    )
+            except JobCancelled:
+                raise
+            except Exception as exc:
+                reason = str(exc)
+                log(f"{model} could not write the script: {reason}")
+        log(f"WARNING: script model failed ({reason}); used a basic template script instead")
     else:
         log("WARNING: Ollama is offline; used a basic template script instead")
     return fallback_script(analysis, language=language, style=style)
@@ -395,15 +413,36 @@ def _vision_caption(image: Path, scene: SceneCut) -> str:
 OUTLINE_SCHEMA = {
     "type": "object",
     "properties": {
+        "truth": {"type": "string"},
         "angle": {"type": "string"},
         "payoff": {"type": "string"},
         "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
-        "hooks": {"type": "array", "items": {"type": "string"}, "minItems": 5, "maxItems": 5},
         "title": {"type": "string"},
         "description": {"type": "string"},
         "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
     },
-    "required": ["angle", "payoff", "facts", "hooks", "title", "description", "tags"],
+    "required": ["truth", "angle", "payoff", "facts", "title", "description", "tags"],
+}
+
+HOOKS_SCHEMA = {
+    "type": "object",
+    "properties": {"hooks": {"type": "array", "items": {"type": "string"}, "minItems": 6, "maxItems": 6}},
+    "required": ["hooks"],
+}
+
+NOTES_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "notes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "text": {"type": "string"}},
+                "required": ["id", "text"],
+            },
+        }
+    },
+    "required": ["notes"],
 }
 
 THUMBNAIL_SCHEMA = {
@@ -432,6 +471,20 @@ BEATS_SCHEMA = {
     "required": ["beats", "label"],
 }
 
+FALSE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "lines": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "wrong": {"type": "string"}},
+                "required": ["id", "wrong"],
+            },
+        }
+    },
+    "required": ["lines"],
+}
 REWRITE_SCHEMA = {
     "type": "object",
     "properties": {
@@ -643,6 +696,8 @@ def _voice_rules(language: str, style: str, brief: ScriptBrief) -> str:
         REGISTER.get(iso_of(language), ""),
         "Tie each line to what is happening on screen, then add what the picture does not say: why it is done, "
         "what it prevents, or what comes next.",
+        "The original speech knows the footage better than the picture notes. Where they disagree, believe the speech, "
+        "but never copy its sentences.",
         "Stay true to the material below. Never contradict it, and never invent failures, accidents, names, numbers or quotes.",
         "No greetings, no hype, no talk of the video, scene or camera. Vary sentence length. Statements beat questions.",
     ]
@@ -669,10 +724,12 @@ def write_story(
     style: str,
     brief: ScriptBrief,
     speed: float = 1.0,
+    plan: Plan | None = None,
+    model: str | None = None,
     log: LogFn,
 ) -> ScriptPackage:
     """Outline first, then one call per 45-second window, then fix only the weak lines."""
-    model = settings.ollama_script_model
+    model = model or settings.ollama_script_model
     rules = _voice_rules(language, style, brief)
     scenes = _scene_windows(analysis)
     duration = max(analysis.duration, 1.0)
@@ -680,28 +737,53 @@ def write_story(
     log("Planning the angle and hooks")
     overview = "\n".join(f"- {s.start:.0f}s: {s.summary}" for s in _evenly([s for s in scenes if s.summary], 40))
     speech = "\n".join(f"- {t.start:.0f}s: {t.text}" for t in _evenly([t for t in analysis.transcript if t.words], 60))
+    schema, telling = OUTLINE_SCHEMA, ""
+    if plan and plan.shapes:
+        schema = {
+            **OUTLINE_SCHEMA,
+            "properties": {
+                "truth": {"type": "string"},
+                "shape": {"type": "string", "enum": plan.shapes},
+                **OUTLINE_SCHEMA["properties"],
+            },
+            "required": ["shape", *OUTLINE_SCHEMA["required"]],
+        }
+        telling = "shape: the story shape that fits this footage best.\n" + "\n".join(
+            f"- {name}: {SHAPES[name]}" for name in plan.shapes
+        )
+        if plan.titles:
+            telling += "\nThe title must be built differently from these earlier titles: " + " | ".join(plan.titles[-6:])
     outline = llm.generate_json(
         model,
         f"""You plan YouTube commentary that keeps people watching.
 {rules}
 
-First work out what is being done from start to finish and what the result is.
-angle: one sentence on what makes this result worth watching. It must be true of the moments listed below.
+First work out what is really going on. The picture notes come from single frames, so they can miss a trick, a joke or
+an illusion and describe only how it looks. The original speech knows. Believe it where the two differ.
+truth: two plain sentences that explain what this really is and how it works or why it is done.
+Copy places and directions exactly from the speech, such as on top, inside or empty.
+angle: one sentence on what makes this result worth watching. It must fit the truth.
 payoff: the finished result shown at the end. facts: what is done, in order, each with its practical reason.
-hooks: 5 different spoken hooks of 8-18 words. Each names the real object or action and makes the viewer want the result.
 title: under 70 characters, names the subject. tags: search terms.
+{telling}
 
 LENGTH: {duration:.0f} seconds
-WHAT HAPPENS:
-{overview[:6000] or "- no visual notes"}
 ORIGINAL SPEECH:
-{speech[:6000] or "- none"}""",
-        OUTLINE_SCHEMA,
+{speech[:6000] or "- none"}
+PICTURE NOTES:
+{overview[:6000] or "- no visual notes"}""",
+        schema,
         temperature=0.6,
         num_predict=1100,
     )
-    hooks = [h.strip() for h in outline.get("hooks") or [] if str(h).strip()]
-    ranked = sorted(hooks, key=lambda h: score_hook(h, language, extra_banned=brief.banned_phrases), reverse=True)
+    shape = str(outline.get("shape") or "")
+    if shape in SHAPES:
+        log(f"Story shape: {shape}")
+        rules += f"\nStory shape: {SHAPES[shape]}"
+    ranked = write_hooks(
+        outline, f"{overview[:1500]}\nORIGINAL SPEECH:\n{speech[:1500] or '- none'}",
+        language=language, brief=brief, plan=plan, rules=rules, model=model,
+    )
     hook = ranked[0] if ranked else _localized_hook(language, _topic_from_analysis(analysis), style)
 
     beats: list[dict[str, Any]] = []
@@ -721,20 +803,127 @@ ORIGINAL SPEECH:
                 language=language,
                 speed=speed,
                 chapter=len(chunks) > 1,
+                model=model,
             )
         )
     if not beats:
         raise ValueError("the model returned no narration")
 
-    lines = _repair_lines([hook, *[b["text"] for b in beats]], rules=rules, language=language, brief=brief, log=log)
+    lines = [hook, *[b["text"] for b in beats]]
+    material = (
+        f"THE TRUTH: {outline.get('truth')}\nORIGINAL SPEECH:\n{speech[:2000] or '- none'}\n"
+        f"PICTURE NOTES, which may only describe how it looks:\n{overview[:2400] or '- no visual notes'}"
+    )
+    log("Checking the script against the footage")
+    lines = _repair_lines(
+        lines, false=find_false_lines(lines, material, model=model, log=log), material=material, rules=rules, language=language, brief=brief, log=log, model=model,
+        used=set().union(*(phrases(text) for text in plan.scripts)) if plan else None,
+    )
     hook = lines[0]
     for beat, text in zip(beats, lines[1:]):
         beat["text"] = text
     package = _package_from_beats(
         analysis, language=language, style=style, outline=outline, hook=hook, hooks=ranked, beats=beats
     )
+    package.shape = shape
     package.thumbnail_texts = write_thumbnail_texts(package)
     return package
+
+
+def write_hooks(
+    outline: dict[str, Any], moments: str, *, language: str, brief: ScriptBrief, plan: Plan | None, rules: str,
+    model: str | None = None,
+) -> list[str]:
+    """Six short openings, best first. The viewer decides in two or three seconds, so this gets its own calls."""
+    model = model or settings.ollama_script_model
+    earlier = plan.hooks[-8:] if plan else []
+    data = llm.generate_json(
+        model,
+        f"""You write only the first spoken line of short videos. A stranger is about to scroll past.
+{rules}
+
+Write 6 different openings. Each is ONE sentence of 5 to 10 words that takes under 3 seconds to say.
+Each must be true for this video, name something real in it, and leave one thing the viewer needs to find out.
+Use each of these ideas once:
+1. A contradiction: two things that should not go together.
+2. A consequence: what happens if one small thing is wrong or missing.
+3. An exact number or size from the facts.
+4. The strange detail that nobody would notice.
+5. The result, said so plainly that it sounds impossible.
+6. The person or thing on screen, and what is really happening to it.
+Good for a bread video: "This bread never touched an oven." "One spoon too much ruins everything." "He bakes it under hot sand."
+Bad: "Discover how bread is made." "You won't believe this bread." "Watch as he makes amazing bread."
+{"Do not sound like these earlier openings: " + " | ".join(earlier) if earlier else ""}
+
+TRUTH: {outline.get("truth")}
+ANGLE: {outline.get("angle")}
+ENDING: {outline.get("payoff")}
+FACTS: {"; ".join(str(f) for f in outline.get("facts") or [])[:900]}
+MOMENTS:
+{moments}""",
+        HOOKS_SCHEMA,
+        temperature=0.8,
+        num_predict=600,
+    )
+    hooks = list(dict.fromkeys(" ".join(str(h).split()).strip('"') for h in data.get("hooks") or [] if str(h).strip()))
+    ranked = sorted(
+        hooks,
+        key=lambda h: score_hook(h, language, extra_banned=brief.banned_phrases) - 6 * likeness(h, earlier),
+        reverse=True,
+    )
+    top = ranked[:5]
+    if len(top) < 2:
+        return ranked
+    verdict = llm.generate_json(
+        model,
+        f"""A stranger hears one of these lines at the start of a video. Choose the one that stops them from scrolling.
+It must be clear without any context, sound like a person talking, and be true. Never choose a line that the moments
+or the original speech contradict.
+{moments}
+LINES:
+""" + "\n".join(f"[{i}] {text}" for i, text in enumerate(top)),
+        {"type": "object", "properties": {"best": {"type": "integer", "minimum": 0, "maximum": len(top) - 1}}, "required": ["best"]},
+        temperature=0.0,
+        num_predict=20,
+    )
+    best = verdict.get("best")
+    if isinstance(best, int) and 0 <= best < len(top):
+        ranked.insert(0, ranked.pop(best))
+    return ranked
+
+
+def add_notes(package: ScriptPackage, log: LogFn) -> None:
+    """Put a short fact on screen for about every third line."""
+    label = language_info(package.language).get("label", package.language)
+    lines = [(i, cue) for i, cue in enumerate(package.cues) if cue.role != "hook"]
+    count = max(len(lines) // 3, 1)
+    listing = "\n".join(f"[{i}] {cue.narration}" for i, cue in lines)
+    try:
+        data = llm.generate_json(
+            llm.language_model(),
+            f"""These lines are spoken in a video. Choose the {count} lines where a small text on screen helps the viewer most.
+Write that text in {label}: 2 to 5 words with the key fact of that line, such as a size, a material, a name or a rule.
+Use only what the line says. Do not repeat the whole line. Do not choose two lines in a row.
+
+{listing}""",
+            NOTES_SCHEMA,
+            temperature=0.2,
+            num_predict=60 * count + 100,
+        )
+    except JobCancelled:
+        raise
+    except Exception as exc:
+        log(f"On-screen facts skipped: {exc}")
+        return
+    allowed, last = dict(lines), -9
+    for item in sorted(data.get("notes") or [], key=lambda item: item.get("id") or 0):
+        index, text = item.get("id"), _native_only(str(item.get("text") or ""), package.language).strip(" .\"'")
+        if index not in allowed or index - last < 2 or not 1 <= len(text.split()) <= 6 or len(text) > 34:
+            continue
+        # A number that the line never says would be a made-up fact.
+        if set(_numbers(text)) - set(_numbers(_digits(allowed[index].narration))):
+            continue
+        allowed[index].note, last = text, index
 
 
 def write_thumbnail_texts(package: ScriptPackage) -> list[str]:
@@ -801,6 +990,7 @@ def _write_window(
     language: str,
     speed: float,
     chapter: bool,
+    model: str,
 ) -> list[dict[str, Any]]:
     start, end = chunk[0].start, chunk[-1].end
     target = target_word_count(end - start, language, speed)
@@ -824,14 +1014,21 @@ def _write_window(
     prompt = f"""You write the narration for part of a YouTube video.
 {rules}
 
+TRUTH: {outline.get("truth")}
+Everything you write must fit the truth. A moment below may only describe how it looks. Then say what it really is.
 ANGLE: {outline.get("angle")}
 FACTS: {"; ".join(str(f) for f in outline.get("facts") or [])[:900]}
 The line just spoken was: "{previous}"
 Continue from it without repeating it.
 
 Write exactly {len(groups)} beats, one per numbered moment, in order. scene = its number.
-Every beat is one or two complete sentences about its own moment.
-Total about {target} words. emphasis: one or two words copied from that beat. label: a 2-4 word chapter name.
+Every beat is one or two complete sentences that fit its own moment.
+Tell ONE story to a friend, not a list of pictures. Each beat follows from the one before with because, but, so, until
+or that is why, and gives a reason, a consequence or an answer. The viewer already sees the picture, so never report it.
+Bad, a list of pictures: "He holds a jar. The jar is glass. He walks past the oven."
+Good, one story: "He never lights the oven, because the sand is already hotter than any flame. So the dough goes straight in, and it has ninety seconds."
+Say plainly who and what it is about. No vague drama such as "hides the trick", "a total lie" or "breaks the silence".
+Total about {target} words. Never put a heading in front of a beat. emphasis: one or two words copied from that beat. label: a 2-4 word chapter name.
 {ending}
 
 MOMENTS:
@@ -843,7 +1040,7 @@ ORIGINAL SPEECH HERE:
     for attempt in range(2):
         extra = "" if attempt == 0 else f"\nThe last draft was too short. Reach {target} words by explaining more, not by padding."
         data = llm.generate_json(
-            settings.ollama_script_model,
+            model,
             prompt + extra,
             _exactly(BEATS_SCHEMA, "beats", len(groups)),
             temperature=0.6,
@@ -851,7 +1048,7 @@ ORIGINAL SPEECH HERE:
         )
         draft = []
         for order, item in enumerate(data.get("beats") or []):
-            text = " ".join(str(item.get("text") or "").split())
+            text = _without_heading(" ".join(str(item.get("text") or "").split()))
             if not text or order >= len(groups):
                 continue
             group = groups[order]
@@ -878,6 +1075,14 @@ ORIGINAL SPEECH HERE:
     return best
 
 
+def _without_heading(text: str) -> str:
+    """Drop a title that the model put in front of a line, such as "Jig Alignment. Stop guessing the angle."."""
+    match = re.match(r"([A-Z][\w'-]*(?: (?:and|of|the|to|[A-Z][\w'-]*)){1,4})[.:] +(?=\S+ \S+)", text)
+    if not match or not match.group(1).split()[-1][0].isupper():
+        return text
+    return text[match.end():]
+
+
 def _units(beats: list[dict[str, Any]], language: str) -> int:
     return sum(spoken_units(b["text"], language) for b in beats)
 
@@ -895,8 +1100,56 @@ def _group_scenes(chunk: list[SceneCut], language: str, minimum: float = 3.2) ->
     return groups
 
 
-def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptBrief, log: LogFn, model: str | None = None) -> list[str]:
-    problems = lint_lines(lines, language, extra_banned=brief.banned_phrases)
+def find_false_lines(lines: list[str], material: str, *, model: str, log: LogFn) -> dict[int, str]:
+    """Lines that state something the footage does not show or the speech contradicts, with the reason."""
+    listing = "\n".join(f"[{i}] {line}" for i, line in enumerate(lines[:40]))
+    try:
+        data = llm.generate_json(
+            model,
+            f"""You check a video script against what is known about the footage.
+KNOWN:
+{material}
+
+SCRIPT:
+{listing}
+
+List only the lines that contradict the truth or that a viewer could prove wrong: an action, object, feeling, number or cause that is not in KNOWN
+or contradicts it. Also list a line that makes no sense by itself. Opinions, jokes, questions and plain common knowledge are fine. Give the id and, in a few words,
+what is wrong. Return an empty list when everything holds.""",
+            FALSE_SCHEMA,
+            temperature=0.0,
+            num_predict=400,
+        )
+    except JobCancelled:
+        raise
+    except Exception as exc:
+        log(f"Fact check skipped: {exc}")
+        return {}
+    return {
+        item["id"]: f'not true for this footage: {" ".join(str(item.get("wrong") or "").split())[:160]}'
+        for item in data.get("lines") or []
+        if isinstance(item.get("id"), int) and 0 <= item["id"] < len(lines)
+    }
+
+
+def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptBrief, log: LogFn, model: str | None = None,
+                  used: set[tuple[str, ...]] | None = None, false: dict[int, str] | None = None,
+                  material: str = "") -> list[str]:
+    """used: word runs from the latest videos, which this one should not repeat. false: lines that failed the fact check."""
+    false = false or {}
+
+    def check(items: list[str]) -> dict[int, list[str]]:
+        found = lint_lines(items, language, extra_banned=brief.banned_phrases)
+        for index, line in enumerate(items):
+            worn = repeated_phrase(line, used) if used else ""
+            if worn:
+                found.setdefault(index, []).append(f'an earlier video already said "{worn}", so say it differently')
+        for index, reason in false.items():
+            if items[index] == lines[index]:
+                found.setdefault(index, []).append(reason)
+        return found
+
+    problems = check(lines)
     if not problems:
         return lines
     log(f"Rewriting {len(problems)} weak line(s)")
@@ -908,9 +1161,13 @@ def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptB
         try:
             data = llm.generate_json(
                 model or settings.ollama_script_model,
-                f"{rules}\n\nRewrite each line to fix its problem. Keep the meaning, language and length. "
-                f"Return the same id for each.\n\n{listing}",
-                REWRITE_SCHEMA,
+                f"{rules}\n\nRewrite only the numbered lines, each to fix its problem. Keep the language and the length. "
+                "Say something concrete: who, what or why. No filler such as \"you'll want to see this\". "
+                f"Return the same id for each.\n\n"
+                + (f"Say only what this material supports:\n{material}\n\n" if false else "")
+                + (f"The whole script, so the new lines fit in:\n{' '.join(lines)[:1500]}\n\n" if len(lines) > 1 else "")
+                + f"LINES TO REWRITE:\n{listing}",
+                _exactly(REWRITE_SCHEMA, "lines", len(batch)),
                 temperature=0.6,
                 num_predict=1200,
             )
@@ -927,8 +1184,8 @@ def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptB
                 continue
             trial = list(fixed)
             trial[index] = text
-            before = len(lint_lines(fixed, language, extra_banned=brief.banned_phrases).get(index, []))
-            after = len(lint_lines(trial, language, extra_banned=brief.banned_phrases).get(index, []))
+            before = len(check(fixed).get(index, []))
+            after = len(check(trial).get(index, []))
             if after < before:
                 fixed = trial
     return fixed

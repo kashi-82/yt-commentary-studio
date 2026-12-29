@@ -120,8 +120,9 @@ def test_templates_keep_the_exact_length(name: str, tmp_path: Path) -> None:
     styles, events = overlay(template, title="A title", language="en-US", width=1080, height=1920, duration=4, color="#ffd700")
     ass = write_ass(tmp_path / "c.ass", words=[WordTiming(word="Hello", start=0, end=1)], cues=[], language="en-US",
                     style=template.captions_shorts, width=1080, height=1920, extra_styles=styles, extra_events=events)
+    band = template.band
     out = render_format(visual, silence, ass, tmp_path / "o.mp4", width=270, height=480, fps=30, mode="shorts",
-                        encoder=SOFT, grade=template.grade, card=template.card)
+                        encoder=SOFT, grade=template.grade, card=template.card, band=band)
     assert abs(media_duration(out) - 4.0) < 0.1
     assert not (tmp_path / "card_mask.png").exists()
 

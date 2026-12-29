@@ -12,3 +12,5 @@ soundfile>=0.12.1
 # Finds captions that are already burned into a video.
 rapidocr>=3.10.1
 safetensors>=0.4.5
+# Libra voices (Urdu, Hindi, English and 13 more languages), Apache-2.0. Pinned to a version that was read and tested.
+libra-tts @ https://github.com/ekambrar100/Libra-TTS/archive/b5db690a9158d5e83e5f61b359682842f382c0d5.zip
