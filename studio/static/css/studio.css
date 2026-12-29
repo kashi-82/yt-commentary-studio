@@ -38,6 +38,8 @@ main { width: 100%; max-width: 940px; margin: 0 auto; padding: 8px clamp(16px, 3
 .system { position: fixed; inset: 60px clamp(16px, 2.4vw, 32px) auto auto; width: 300px; margin: 0; padding: 18px; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--raised); color: var(--muted); font-size: 13px; box-shadow: 0 12px 32px rgb(0 0 0 / 0.45); }
 .system > * + * { margin-top: 14px; }
 .system ul { margin: 4px 0 0; padding-left: 18px; max-height: 220px; overflow-y: auto; color: var(--ink); }
+.system .cookie-setting { display: grid; gap: 6px; color: var(--ink); }
+.system .cookie-setting select { width: 100%; min-height: 36px; }
 .hw { display: grid; gap: 4px; }
 .hw b { color: var(--ink); font-weight: 600; }
 .hw span::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 8px; background: var(--good); }

@@ -100,6 +100,7 @@ async function boot() {
   loadLooks();
   bindCatalogTools();
   bindUpdateButton();
+  bindCookieSetting();
   bindPresets();
   await loadPresets();
   await restoreJobs();
@@ -506,6 +507,17 @@ function setSourceMode(mode) {
   document.getElementById("fileList").hidden = mode !== "file" || !files.length;
   if (mode === "link") document.getElementById("links").focus();
   renderSummary();
+}
+
+function bindCookieSetting() {
+  const select = document.getElementById("cookieBrowser");
+  if (!select) return;
+  api("/api/system/link-settings").then((data) => {
+    select.value = data.cookie_browser || "auto";
+  }).catch(() => {});
+  select.addEventListener("change", () => act(async () => {
+    await api("/api/system/link-settings", { method: "PUT", json: { cookie_browser: select.value } });
+  }));
 }
 
 function bindLinks() {

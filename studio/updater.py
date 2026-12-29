@@ -116,12 +116,16 @@ def apply_update() -> dict[str, Any]:
     pip_result = None
     if changed and requirements_changed(RUNNING["full_commit"]):
         pip_result = install_requirements()
+    from studio.link_import import upgrade_downloader
+
+    downloader = upgrade_downloader()
     return {
         "ok": True,
         "updated": changed,
         "before": RUNNING,
         "after": after,
         "pip": pip_result,
+        "downloader": downloader,
         "restart_required": changed,
         "detail": pull.stdout.strip()[-800:] if pull else "",
     }

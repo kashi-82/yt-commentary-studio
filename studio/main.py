@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -28,7 +28,17 @@ from studio.config import settings
 from studio.hardware import system_report
 from studio.cache import cache_size, clear_cache
 from studio.jobs import JobStateError, store
-from studio.link_import import VIDEO_TYPES, LinkError, clean_link, site_name
+from studio.link_import import (
+    VIDEO_TYPES,
+    LinkError,
+    clean_link,
+    installed_browsers,
+    link_settings,
+    maybe_update_downloader,
+    save_link_settings,
+    site_name,
+    upgrade_downloader,
+)
 from studio.presets import delete_preset, list_presets, save_preset
 from studio.schemas import CaptionStyle, EditTemplate, ChannelPreset, JobOptions, PreviewRequest, ScriptEdit
 from studio.script_lint import lint_lines
@@ -39,7 +49,14 @@ from studio.vram import vram_manager
 
 STATIC = Path(__file__).resolve().parent / "static"
 
-app = FastAPI(title=settings.app_name, version=__version__)
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    if "pytest" not in sys.modules and os.environ.get("YTCS_SKIP_DOWNLOADER_UPDATE") != "1":
+        threading.Thread(target=maybe_update_downloader, name="ytcs-ytdlp", daemon=True).start()
+    yield
+
+
+app = FastAPI(title=settings.app_name, version=__version__, lifespan=_lifespan)
 # Read once, so an open studio keeps the page that fits its code until it restarts into an update.
 PAGE_FILES = {path.relative_to(STATIC).as_posix(): path.read_bytes() for path in STATIC.rglob("*") if path.is_file()}
 RUN_ID = uuid.uuid4().hex
@@ -283,13 +300,24 @@ def system_quit() -> dict:
 def update_downloader() -> dict:
     if any(job.status in {"queued", "running"} for job in store.list()):
         raise HTTPException(409, "A render is running. Wait for it to finish first.")
-    done = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp[default]"],
-        capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL,
-    )
-    if done.returncode:
+    result = upgrade_downloader()
+    if not result["ok"]:
         raise HTTPException(503, "The link downloader could not be updated. Check the internet connection.")
-    return {"changed": "Successfully installed" in done.stdout}
+    return {"changed": result["changed"], "yt_dlp": result["yt_dlp"], "yt_dlp_ejs": result["yt_dlp_ejs"]}
+
+
+@app.get("/api/system/link-settings")
+def get_link_settings() -> dict:
+    return {**link_settings(), "browsers": installed_browsers()}
+
+
+@app.put("/api/system/link-settings")
+def put_link_settings(payload: dict) -> dict:
+    try:
+        saved = save_link_settings(str(payload.get("cookie_browser") or "auto"))
+    except LinkError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {**saved, "browsers": installed_browsers()}
 
 
 @app.get("/api/jobs")
