@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 import sys
 import time
 import urllib.error
@@ -33,12 +34,13 @@ def download(url: str, dest: Path) -> None:
 # Apache 2.0 model, MIT program. Fixed versions, so everybody gets the files that were tested.
 STORY_MODEL = "https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF/resolve/7b92b5b28818151e8669af2e45e88d6086f490dd/"
 STORY_PROGRAM = "https://github.com/ggml-org/llama.cpp/releases/download/b13793/"
+STORY_EYES = "gemma-4-26B-A4B-it-qat-mmproj-F16.gguf"
 STORY_FILES = {
     "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf": (
         STORY_MODEL + "gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",
         "a7c5bc715f5ff8e99a3e8901ce7d2b42b402c669bf24f7c5250747633d0f5891",
     ),
-    "gemma-4-26B-A4B-it-qat-mmproj-F16.gguf": (STORY_MODEL + "mmproj-F16.gguf", "d00f211a7d4f7fb19bd9b75d8e9342eccffb5920b08fd9562167560fdfcc5dd1"),
+    STORY_EYES: (STORY_MODEL + "mmproj-F16.gguf", "d00f211a7d4f7fb19bd9b75d8e9342eccffb5920b08fd9562167560fdfcc5dd1"),
 }
 STORY_ZIPS = {
     "cudart-llama-bin-win-cuda-12.4-x64.zip": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
@@ -93,8 +95,16 @@ def download_story() -> None:
             with zipfile.ZipFile(folder / name) as archive:
                 archive.extractall(program)
             (folder / name).unlink()
+    small = folder / STORY_EYES.replace("F16", "Q8")
     for name, (url, sha256) in STORY_FILES.items():
-        download_checked(url, folder / name, sha256)
+        if name != STORY_EYES or not small.exists():
+            download_checked(url, folder / name, sha256)
+    if not small.exists():
+        # The part that reads pictures runs almost twice as fast in this format, and saw the same things in the tests.
+        part = small.with_name(small.name + ".part")
+        subprocess.run([str(program / "llama-quantize.exe"), str(folder / STORY_EYES), str(part), "Q8_0"], check=True)
+        part.replace(small)
+        (folder / STORY_EYES).unlink()
 
 
 def main() -> int:

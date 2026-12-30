@@ -1151,7 +1151,12 @@ def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptB
 
     def check(items: list[str]) -> dict[int, list[str]]:
         found = lint_lines(items, language, extra_banned=brief.banned_phrases)
+        said: set[tuple[str, ...]] = set()
         for index, line in enumerate(items):
+            twice = repeated_phrase(line, said)
+            if twice:
+                found.setdefault(index, []).append(f'the script already said "{twice}", so say what is new here')
+            said |= phrases(line)
             worn = repeated_phrase(line, used) if used else ""
             if worn:
                 found.setdefault(index, []).append(f'an earlier video already said "{worn}", so say it differently')

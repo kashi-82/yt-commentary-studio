@@ -18,7 +18,7 @@ This Phase 1 MVP is built for:
 
 1. Import a local video, or paste a link and the studio downloads it.
 2. Transcribe speech, detect scene cuts, and optionally strip original narration with Demucs while keeping ambience.
-3. Describe keyframes and write the script with Ollama. `qwen3.5:4b` (Apache 2.0) looks at the frames. `gemma4:12b-it-qat` (Apache 2.0, about 7 GB) plans and writes the script in English, checks each line against the footage, retells it in each other language, and writes the thumbnail words. It runs partly on the CPU, so allow about five minutes for the script of a Short, up to five more for each extra language, and much longer for long videos. *Script writer: Fast* uses the small model instead: quicker, with weaker facts and hooks. Read non-English scripts before publishing.
+3. Describe keyframes and write the script with Ollama. `qwen3.5:4b` (Apache 2.0) looks at the frames. `gemma4:12b-it-qat` (Apache 2.0, about 7 GB) plans and writes the script in English, checks each line against the footage, retells it in each other language, and writes the thumbnail words. It runs partly on the CPU, so allow about five minutes for the script of a Short, up to five more for each extra language, and much longer for long videos. *Script writer: Fast* uses the small model instead: quicker, with weaker facts and hooks. *Script writer: Story* watches the whole video in order, looks again where a quick result was missed, works out what really happens, writes three versions and polishes the best one. It needs a larger model, see below. Read non-English scripts before publishing.
 4. Speak the script with **all 54 Kokoro-82M voices** , **8 Libra voices** (Apache 2.0, on this PC, 16 languages, 12 ways of speaking), or **every Edge neural voice** in the bundled catalog (100+ locales). The Voice dropdown lists the ultra-realistic voices and top picks first, and **Preview** auditions the selected voice.
 5. Master the voice to YouTube loudness (`-14 LUFS`) and render 16:9 and/or 9:16 videos with Ken Burns motion, per-shot 9:16 framing, ducked ambience, and ASS captions timed to the recorded voice.
 6. Export `exports/<job_id>/<lang>/` with `long_16x9.mp4`, `short_9x16.mp4`, `captions.ass`, `metadata.json`, `script.txt`, and three designed thumbnails for each format: `thumbnail_long_*.jpg` (1280x720) and `thumbnail_shorts_*.jpg` (1080x1920). Change their words under *Edit script*; that does not render the video again.
@@ -89,6 +89,16 @@ Typical sequential occupancy on the 1660 SUPER:
 - NVENC encode uses the encoder block, not the language model
 
 If NVENC cannot open, renders fall back to `libx264 -crf 18`.
+
+## The Story writer
+
+It uses Gemma 4 26B (Apache 2.0) through llama.cpp (MIT). Download both once, about 17 GB:
+
+```powershell
+python scripts\download_models.py --story
+```
+
+The files go to `.cache\yt-commentary-studio` in your user folder. Keep them on a fast SSD, or set `YTCS_BIG_MODELS_DIR` to another one. 32 GB of normal memory is recommended, with few other programs open. Once the model is there, it also retells every script in the other languages. Without it, *Story* falls back to *Best*.
 
 ## Manual developer commands
 

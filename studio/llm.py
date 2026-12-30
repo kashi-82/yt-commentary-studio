@@ -48,10 +48,10 @@ def story_ready() -> bool:
 
 
 @contextmanager
-def loaded(model: str, *, spare_mb: int = 0) -> Iterator[Any]:
+def loaded(model: str) -> Iterator[Any]:
     """Keep one model on the card. Inside, `generate` with the same model does not load it again."""
     if llama.is_local(model):
-        with vram_manager.occupy(f"llama:{model}", lambda: llama.Server(model, spare_mb)) as server:
+        with vram_manager.occupy(f"llama:{model}", lambda: llama.Server(model)) as server:
             yield server
     else:
         with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):

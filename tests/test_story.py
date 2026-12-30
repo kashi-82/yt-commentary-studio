@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import cv2
+import numpy as np
 import pytest
 
 from studio import analysis as analysis_module
@@ -63,17 +65,23 @@ def test_parts_cover_the_video_without_gaps(duration):
     assert all(end - start >= 2.2 and text for start, end, text in parts)
 
 
-def test_second_look_goes_where_an_action_ends_without_a_result(monkeypatch):
-    actions = [
-        {"end": 4.0, "action": "He waves.", "object": "his hand", "result": "she waves back", "look_again": 9},
-        {"end": 40.0, "action": "He presses the apple.", "object": "the apple", "result": "missing", "look_again": 8},
-        {"end": 70.0, "action": "He nods.", "object": "his head", "result": "none", "look_again": 1},
+def test_second_look_goes_where_an_action_ends_without_a_result():
+    notes = [
+        "The woman in white presses the whole apple against his back.",
+        "In a new room, the woman in blue presses the apple into his back.",
+        "The woman in blue still presses the apple into his back.",
+        "The apple breaks into pieces.",
+        "The man in grey touches the back of the man in green.",
+        "The man in grey still touches the back of the man in green.",
+        "Both men are smiling.",
+        "Both men are laughing.",
     ]
-    monkeypatch.setattr(story.llm, "generate_json", lambda *a, **k: {"actions": actions})
-    looks = story._what_to_check("x", _seen(75), "speech", 75.0, 2.5, print)
-    assert [look[2:] for look in looks] == [("He waves", "his hand"), ("He presses the apple", "the apple")]
+    moments = [story.Moment(at=float(at), text=text) for at, text in enumerate(notes)]
+    looks = story._what_to_check(moments, "the apple", 8.0, 0.5)
+    # The first press ends with a cut and the third stays open. The second is followed by its result.
+    assert [look[2] for look in looks] == [notes[0].rstrip("."), notes[5].rstrip(".")]
     start, end = looks[1][:2]
-    assert start < 40 < end and end - 40 > 40 - start
+    assert start < 5 < end and end - 5 > 5 - start
 
 
 def test_story_is_written_with_one_beat_for_each_part(monkeypatch):
@@ -101,3 +109,19 @@ def test_story_is_written_with_one_beat_for_each_part(monkeypatch):
     assert len(package.cues) == count + 1
     assert not any("[" in cue.narration for cue in package.cues)
     assert package.cues[-1].source_end == analysis.duration
+
+
+def test_zoom_cuts_out_the_part_that_moves():
+    pictures = []
+    for index in range(4):
+        image = np.full((1280, 720, 3), 90, np.uint8)
+        cv2.rectangle(image, (500, 900 + index * 40), (600, 1000 + index * 40), (0, 0, 255), -1)
+        pictures.append((float(index), cv2.imencode(".png", image)[1].tobytes()))
+    zoomed = story._zoom(pictures)
+    assert [at for at, _ in zoomed] == [0.0, 1.0, 2.0, 3.0]
+    image = cv2.imdecode(np.frombuffer(zoomed[0][1], np.uint8), cv2.IMREAD_COLOR)
+    assert image.shape == (story.ZOOM_SIDE, story.ZOOM_SIDE, 3)
+    # The square fills more of the picture than before.
+    red = (image[:, :, 2] > 200) & (image[:, :, 0] < 60)
+    assert red.mean() > 100 * 100 / (1280 * 720) * 2
+    assert story._zoom(pictures[:1]) == pictures[:1]

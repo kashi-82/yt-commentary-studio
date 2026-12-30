@@ -31,6 +31,7 @@ from studio.editor import render_language_outputs
 from studio.ffmpeg_tools import JobCancelled, raise_if_cancelled
 from studio.link_import import download, site_name
 from studio.mastering import master_voice
+from studio.old_captions import VERSION as CAPTIONS_VERSION
 from studio.old_captions import Band, clean_in_own_process
 from studio.schemas import AnalysisResult, JobOptions, JobRecord, ScriptPackage
 from studio.subject import find_subject
@@ -48,8 +49,6 @@ WARNING = "WARNING:"
 SCRIPT_VERSION = 5
 RENDER_VERSION = 5
 THUMBNAIL_VERSION = 1
-# Card memory for repainting old captions while the large model watches the video.
-REPAINT_MB = 2000
 
 
 class ReviewNeeded(Exception):
@@ -66,7 +65,8 @@ class _Run:
         self.template: Template = TEMPLATES["Classic"]
         self.old_band: Band | None = None
         self.plan: Plan | None = None
-        self.repaint: Future | None = None  # The caption repair that runs while the video is watched.
+        self.repair_failed = False
+        self.repaint: Future | None = None  # The caption repair that runs while the voice is recorded.
         self.seen: story.Watched | None = None  # Only for the "Story" writer.
         job.timings = {}
         job.warnings = []
@@ -169,7 +169,10 @@ def _run_steps(run: _Run) -> dict:
         raise ReviewNeeded()
 
     if options.replace_old_captions:
-        source = _without_old_captions(run, source, folder)
+        # The voices need little of the card. The large models need all of it, so this waited for them.
+        helper = ThreadPoolExecutor(1)
+        run.repaint = helper.submit(_repaint, run, source, folder)
+        helper.shutdown(wait=False)
 
     outputs: dict = {"export_root": str(export_root), "languages": {}}
     router = TTSRouter()
@@ -250,18 +253,20 @@ def _repaint(run: _Run, source: Path, folder: Path) -> tuple[Path, Band | None]:
         return clean_in_own_process(source, folder, run.log)
 
 
-def _without_old_captions(run: _Run, source: Path, folder: Path) -> Path:
-    run.step("clean", 0.48, "Looking for captions that are already in the video")
+def _without_old_captions(run: _Run, source: Path) -> Path:
+    if not run.repaint:
+        return source
+    if not run.repaint.done():
+        run.log("Waiting for the picture behind the old captions")
     try:
-        clean, run.old_band = run.repaint.result() if run.repaint else _repaint(run, source, folder)
+        clean, run.old_band = run.repaint.result()
         return clean
     except JobCancelled:
         raise
     except Exception as exc:
         run.log(f"{WARNING} the old captions in the video could not be removed: {exc}")
+        run.repair_failed = True
         return source
-    finally:
-        vram_manager.release()
 
 
 def _analyze(run: _Run, source: Path, folder: Path, options: JobOptions) -> AnalysisResult:
@@ -290,12 +295,9 @@ def _watch(run: _Run, source: Path, folder: Path, analysis: AnalysisResult) -> N
                 "Run: python scripts/download_models.py --story")
         return
     run.step("analysis", 0.16, "Watching the whole video")
-    helper = ThreadPoolExecutor(1)
-    if options.replace_old_captions and not story.watched(folder):
-        run.repaint = helper.submit(_repaint, run, source, folder)
     with run.timed("vision"):
         try:
-            seen = story.watch(source, analysis, folder, run.log, spare_mb=REPAINT_MB if run.repaint else 0)
+            seen = story.watch(source, analysis, folder, run.log)
         except JobCancelled:
             raise
         except Exception as exc:
@@ -303,7 +305,6 @@ def _watch(run: _Run, source: Path, folder: Path, analysis: AnalysisResult) -> N
             return
         finally:
             vram_manager.release()
-            helper.shutdown(wait=False)
     story.describe_scenes(analysis, seen)
     run.seen = seen
 
@@ -450,13 +451,13 @@ def _produce(
 
     skip = {"languages", "voices", "review_script", "brief", "make_thumbnails"}
     template, automatic = run.template, options.template == AUTO
-    band = run.old_band
-    key = cache.digest(RENDER_VERSION, repr(template), band and band.middle,
+    key = cache.digest(RENDER_VERSION, repr(template), options.replace_old_captions and CAPTIONS_VERSION,
                        package.model_dump(exclude=set() if template.title == "open" else {"thumbnail_texts"}), voice_id, options.model_dump(exclude=skip))
     done_file = lang_dir / "rendered.json"
     finished = _finished_render(done_file, key)
     if finished:
         run.log(f"The {language} video is already rendered")
+        source = _without_old_captions(run, source)
         _thumbnails(run, source, analysis, package, export_dir, finished)
         cache.write_atomic(done_file, json.dumps({"key": key, "outputs": finished}, ensure_ascii=False))
         return finished
@@ -493,6 +494,8 @@ def _produce(
         lang_dir / "words.json", json.dumps([w.model_dump() for w in words], indent=2, ensure_ascii=False)
     )
 
+    source = _without_old_captions(run, source)
+    band = run.old_band
     run.step("render", base + share * 0.45, f"Stage 4 — rendering {language} video")
     music = Path(options.background_music) if options.background_music else None
     if music and not music.exists():
@@ -546,7 +549,7 @@ def _produce(
         voice=synth.voice,
         duration=duration,
     )
-    cache.write_atomic(done_file, json.dumps({"key": key, "outputs": rendered}, ensure_ascii=False))
+    cache.write_atomic(done_file, json.dumps({"key": "" if run.repair_failed else key, "outputs": rendered}, ensure_ascii=False))
     return rendered
 
 

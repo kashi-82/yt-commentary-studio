@@ -37,7 +37,7 @@ class Model:
 MODELS = {
     "gemma4-26b": Model(
         ("gemma-4-26B-A4B-it-qat-UD-Q4_K_XL.gguf",), ("--fit", "on", "-t", "8", "-ub", "1024"), 64,
-        "gemma-4-26B-A4B-it-qat-mmproj-F16.gguf",
+        "gemma-4-26B-A4B-it-qat-mmproj-Q8.gguf",
     ),
 }
 
@@ -54,9 +54,9 @@ def ready(*models: str) -> bool:
 
 
 class Server:
-    """One running model. `spare_mb` is card memory left for another program."""
+    """One running model."""
 
-    def __init__(self, name: str, spare_mb: int = 0) -> None:
+    def __init__(self, name: str) -> None:
         model, folder = MODELS[name], settings.big_models_dir
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -66,7 +66,7 @@ class Server:
             "--host", "127.0.0.1", "--port", str(port), "-np", "1", "--jinja", "-c", str(CONTEXT),
             # By default 8 GB of normal memory is set aside for old prompts, which the model itself needs more.
             "--cache-ram", "0", *model.flags,
-            "--fit-target", str(FREE_MB + spare_mb),
+            "--fit-target", str(FREE_MB),
         ]
         if model.picture_file:
             command += ["--mmproj", str(folder / model.picture_file)]

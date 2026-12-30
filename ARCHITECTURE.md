@@ -46,7 +46,9 @@ Ollama is asked to drop weights even when the Python process never imported the 
 
 ## Stage 2 — Commentary
 
-- One model, `qwen3.5:4b`, does vision and script, so it stays loaded for the whole stage.
+- `Story` (`story.py`, `llama.py`): Gemma 4 26B watches the video in groups of ten pictures. Up to 24 seconds it sees a picture every half second. In a longer video it lists quick actions without a visible result and looks at those moments again, eight pictures each. It reasons once to work out the story, writes three versions, judges them, and polishes the best. Videos over 150 seconds use the windows below, with the same facts.
+- llama.cpp keeps part of the model in normal memory. One server runs at a time and ends with the studio. Old captions are repainted in their own process while the voice is recorded. Next to the large model both would take twice as long.
+- `Best` and `Fast`: `qwen3.5:4b` does the vision and stays loaded between the steps that use it.
 - Vision: up to 6 scenes per minute (at least 12) get a caption. Skipped scenes borrow the nearest one.
 - Script: an outline with five scored hooks, then one call per 45 seconds, then a rewrite of only the lines that fail `script_lint.py`.
 - The chosen hook is the first spoken line and plays over the ending footage.
