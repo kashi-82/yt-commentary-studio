@@ -125,3 +125,15 @@ def test_zoom_cuts_out_the_part_that_moves():
     red = (image[:, :, 2] > 200) & (image[:, :, 0] < 60)
     assert red.mean() > 100 * 100 / (1280 * 720) * 2
     assert story._zoom(pictures[:1]) == pictures[:1]
+
+
+def test_server_starts_again_only_when_it_became_much_slower():
+    server = llama.Server.__new__(llama.Server)
+    server._best, server._crowded = 0.0, False
+    server._watch_speed({"predicted_n": 200, "predicted_per_second": 20.0})
+    server._watch_speed({"predicted_n": 200, "predicted_per_second": 12.0})
+    assert not server._crowded
+    server._watch_speed({"predicted_n": 5, "predicted_per_second": 1.0})
+    assert not server._crowded  # Too short to tell.
+    server._watch_speed({"predicted_n": 200, "predicted_per_second": 3.0})
+    assert server._crowded

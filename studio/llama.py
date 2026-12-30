@@ -22,6 +22,7 @@ from studio.ffmpeg_tools import raise_if_cancelled
 CONTEXT = 8192
 # Card memory left for Windows and open programs. With too little, reading a picture takes four times as long.
 FREE_MB = 1000
+RESTARTS = 2  # For each server, when another program has taken the card memory.
 START_LIMIT = 240  # Seconds. The first start after a reboot reads the whole model from the disk.
 
 
@@ -57,7 +58,13 @@ class Server:
     """One running model."""
 
     def __init__(self, name: str) -> None:
-        model, folder = MODELS[name], settings.big_models_dir
+        self.name, self.top_k = name, MODELS[name].top_k
+        self._restarts = 0
+        self._start()
+
+    def _start(self) -> None:
+        model, folder = MODELS[self.name], settings.big_models_dir
+        self._best, self._crowded = 0.0, False
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
@@ -70,7 +77,6 @@ class Server:
         ]
         if model.picture_file:
             command += ["--mmproj", str(folder / model.picture_file)]
-        self.name, self.top_k = name, model.top_k
         self.url = f"http://127.0.0.1:{port}"
         self._log_path = settings.data_dir / "llama.log"
         with self._log_path.open("wb") as log:
@@ -113,6 +119,11 @@ class Server:
         self, prompt: str, *, images: Sequence[bytes], labels: Sequence[str], schema: dict[str, Any] | None,
         temperature: float, num_predict: int, repeat_penalty: float, think: int = 0,
     ) -> str:
+        if self._crowded and self._restarts < RESTARTS:
+            # A browser that opens now can make this six times slower. A new start fits the model to the memory that is left.
+            self._restarts += 1
+            self.close()
+            self._start()
         content: list[dict[str, Any]] = []
         for index, image in enumerate(images):
             if index < len(labels):
@@ -132,7 +143,7 @@ class Server:
         parts: list[str] = []
         # Reading ten pictures takes the most time before the first word.
         with httpx.stream(
-            "POST", f"{self.url}/v1/chat/completions", json=payload, timeout=httpx.Timeout(20.0, read=300.0)
+            "POST", f"{self.url}/v1/chat/completions", json=payload, timeout=httpx.Timeout(20.0, read=900.0)
         ) as response:
             if response.status_code >= 400:
                 response.read()
@@ -144,9 +155,18 @@ class Server:
                 chunk = json.loads(line[6:])
                 if chunk.get("error"):
                     raise RuntimeError(f"{self.name}: {str(chunk['error'])[:300]}")
+                self._watch_speed(chunk.get("timings") or {})
                 for choice in chunk.get("choices") or []:
                     parts.append((choice.get("delta") or {}).get("content") or "")
         return "".join(parts).strip()
+
+    def _watch_speed(self, timings: dict[str, Any]) -> None:
+        """The server sends its speed with the last part of an answer."""
+        speed = float(timings.get("predicted_per_second") or 0)
+        if int(timings.get("predicted_n") or 0) < 30 or speed <= 0:
+            return
+        self._best = max(self._best, speed)
+        self._crowded = speed < self._best * 0.45
 
 
 def _end_with_us(process: subprocess.Popen) -> Any:
