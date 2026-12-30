@@ -1,4 +1,4 @@
-"""Ollama client shared by the vision and script stages.
+"""The local language models: Ollama, and the large models in studio.llama.
 
 Models stay loaded between calls (`keep_alive`), and the VRAM manager unloads
 them when the stage ends. Streaming lets a cancelled job stop mid-answer.
@@ -9,13 +9,16 @@ from __future__ import annotations
 import base64
 import json
 import re
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import httpx
 
+from studio import llama
 from studio.config import settings
 from studio.ffmpeg_tools import raise_if_cancelled
+from studio.vram import unload_ollama, vram_manager
 
 KEEP_ALIVE = "10m"
 # One size everywhere: Ollama reloads the model whenever it changes.
@@ -39,14 +42,36 @@ def installed_models() -> set[str]:
         return set()
 
 
+def story_ready() -> bool:
+    """Whether the large models that watch and write are on this PC."""
+    return llama.ready(settings.watch_model, settings.story_model)
+
+
+@contextmanager
+def loaded(model: str, *, spare_mb: int = 0) -> Iterator[Any]:
+    """Keep one model on the card. Inside, `generate` with the same model does not load it again."""
+    if llama.is_local(model):
+        with vram_manager.occupy(f"llama:{model}", lambda: llama.Server(model, spare_mb)) as server:
+            yield server
+    else:
+        with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
+            yield model
+
+
 def language_model() -> str:
-    """The strong language model when it is installed, otherwise the normal script model."""
+    """The strongest language model on this PC, otherwise the normal script model."""
+    return settings.story_model if llama.ready(settings.story_model) else ollama_language_model()
+
+
+def ollama_language_model() -> str:
     wanted = settings.ollama_language_model
     return wanted if wanted in installed_models() else settings.ollama_script_model
 
 
 def writer_model(quality: str) -> str:
-    return language_model() if quality == "Best" else settings.ollama_script_model
+    if quality == "Story" and llama.ready(settings.story_model):
+        return settings.story_model
+    return settings.ollama_script_model if quality == "Fast" else ollama_language_model()
 
 
 def generate(
@@ -54,12 +79,22 @@ def generate(
     prompt: str,
     *,
     images: Sequence[Path | bytes] = (),
+    labels: Sequence[str] = (),
     schema: dict[str, Any] | None = None,
     temperature: float = 0.7,
     num_ctx: int | None = None,
     num_predict: int = 1600,
     repeat_penalty: float = 1.0,
+    think: int = 0,
 ) -> str:
+    """think: words the model may use to reason first. Only the large models do that."""
+    if llama.is_local(model):
+        with loaded(model) as server:
+            return server.generate(
+                prompt, images=[item if isinstance(item, bytes) else Path(item).read_bytes() for item in images],
+                labels=labels, schema=schema, temperature=temperature, num_predict=num_predict, repeat_penalty=repeat_penalty,
+                think=think,
+            )
     if num_ctx is None:
         num_ctx = LANGUAGE_CTX if model == settings.ollama_language_model else NUM_CTX
     payload: dict[str, Any] = {

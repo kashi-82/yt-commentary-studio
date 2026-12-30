@@ -11,7 +11,7 @@ from typing import Any
 from studio.config import settings
 from studio.schemas import AnalysisResult
 
-ANALYSIS_VERSION = 1
+ANALYSIS_VERSION = 2  # 2: Hindi and Urdu speech is no longer taken for English.
 
 
 def digest(*parts: Any) -> str:

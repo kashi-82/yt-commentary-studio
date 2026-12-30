@@ -195,7 +195,7 @@ class JobOptions(BaseModel):
     # A new angle, script shape and look for every video, chosen against the ones made before.
     vary: bool = True
     # Best uses the larger language model. It is slower, and its facts and wording are clearly better.
-    script_quality: Literal["Best", "Fast"] = "Best"
+    script_quality: Literal["Story", "Best", "Fast"] = "Best"
     marker: Literal["Auto", "Off", "Circle", "Arrow"] = "Auto"
     headline: Literal["Auto", "Off", "On"] = "Auto"
     notes: bool = False

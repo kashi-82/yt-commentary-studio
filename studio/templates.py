@@ -208,7 +208,7 @@ def get_template(name: str) -> Template:
 
 
 def choose_template(
-    analysis: AnalysisResult, *, style: str, log: Callable[[str], None], avoid: Sequence[str] = ()
+    analysis: AnalysisResult, *, style: str, log: Callable[[str], None], avoid: Sequence[str] = (), model: str = "",
 ) -> Template:
     """Let the local model match the footage to a template. avoid: templates of the latest videos."""
     scenes = [scene.summary for scene in analysis.scenes if scene.summary][:12]
@@ -227,7 +227,7 @@ def choose_template(
             "required": ["template"],
         }
         try:
-            answer = llm.generate_json(settings.ollama_script_model, prompt, schema, temperature=0.0, num_predict=60)
+            answer = llm.generate_json(model or settings.ollama_script_model, prompt, schema, temperature=0.0, num_predict=60)
             chosen = TEMPLATES[answer["template"]]
             log(f"Chose the {chosen.name} template for this video")
             return chosen
