@@ -25,7 +25,7 @@ import numpy as np
 from studio.ffmpeg_tools import raise_if_cancelled, run_process, video_stream, which_ffmpeg
 
 LogFn = Callable[[str], None]
-VERSION = 1  # Raise it when the finder or the repair changes.
+VERSION = 2  # Raise it when the finder or the repair changes.
 SAMPLES = 90
 READ_WIDTH = 540
 CHUNK = 240  # Frames repaired at once. Bigger uses more memory.
@@ -495,6 +495,7 @@ def _finish_shot(
         behind = _carry(painted, holes, patches, keys, behind_moves, range(count - 1, -1, -1))
         ahead = one_way.result()
     soft = max(int(room.line * 0.07), 1)
+    offsets = _donors(holes, room.line)
 
     def blend(index: int) -> np.ndarray | None:
         patch = patches[index]
@@ -505,12 +506,138 @@ def _finish_shot(
         rest = (trust_two**3 + 1e-4)[..., None]
         mix = (one * weight + two * rest) / (weight + rest)
         hole = holes[index][patch]
+        mix = _with_texture(mix, crops[index], holes[index], patch, offsets, min(room.frame) / 70)
         # A soft edge inside the mask's margin hides the seam.
         alpha = cv2.GaussianBlur(cv2.erode(hole, np.ones((soft, soft), np.uint8)), (0, 0), soft * 0.6)
         alpha = (alpha.astype(np.float32) / 255)[..., None] * (hole > 0)[..., None]
         return np.clip(crops[index][patch] * (1 - alpha) + mix * alpha + 0.5, 0, 255).astype(np.uint8)
 
     return list(pool.map(blend, range(count)))
+
+
+def _soft(picture: np.ndarray, sigma: float) -> np.ndarray:
+    """A wide blur, worked out on a small copy because that is much faster."""
+    shrink = max(int(sigma / 3), 1)
+    if shrink == 1:
+        return cv2.GaussianBlur(picture, (0, 0), sigma)
+    height, width = picture.shape[:2]
+    small = cv2.resize(picture, (max(width // shrink, 1), max(height // shrink, 1)), interpolation=cv2.INTER_AREA)
+    return cv2.resize(cv2.GaussianBlur(small, (0, 0), sigma / shrink), (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+def _donors(holes: np.ndarray, line: float) -> list[tuple[int, int]]:
+    """Steps (down, right) from the caption to real picture nearby. One set for a shot, so that the texture does not jump."""
+    rows = np.flatnonzero(holes.any(axis=(0, 2)))
+    tall, aside = int(rows[-1] - rows[0]) + 1, int(line * 0.4)
+    steps = []
+    for index, share in enumerate((0.6, 0.85, 1.1, 1.35, 1.6)):
+        turn = aside * (-1) ** index
+        steps += [(int(tall * share), turn), (-int(tall * share), -turn)]
+    return steps
+
+
+def _with_texture(
+    mix: np.ndarray, crop: np.ndarray, hole: np.ndarray, patch: tuple[slice, slice], offsets: list[tuple[int, int]],
+    fine: float,
+) -> np.ndarray:
+    """Give the painted part the fine detail of its surroundings.
+
+    The paint and its averaging are smooth, which shows as a blurred box on grass, cloth or stone. The detail comes
+    from real picture of the same colour close by, in the same frame, so it moves with the scene.
+    """
+    step = 4  # How well a donor fits changes slowly, so it is worked out for every fourth pixel.
+    height, width = (size // step * step for size in hole.shape)
+    rows, columns = np.flatnonzero(hole.any(axis=1)), np.flatnonzero(hole.any(axis=0))
+    y0, x0 = max(rows[0], patch[0].start) // step * step, max(columns[0], patch[1].start) // step * step
+    y0, x0 = max(y0, -(-patch[0].start // step) * step), max(x0, -(-patch[1].start // step) * step)
+    y1, x1 = min(-(-(rows[-1] + 1) // step) * step, height), min(-(-(columns[-1] + 1) // step) * step, width)
+    y1, x1 = min(y1, patch[0].stop // step * step), min(x1, patch[1].stop // step * step)
+    if y1 - y0 < step * 4 or x1 - x0 < step * 4:
+        return mix
+    inside = (slice(y0 - patch[0].start, y1 - patch[0].start), slice(x0 - patch[1].start, x1 - patch[1].start))
+
+    def less(picture: np.ndarray) -> np.ndarray:
+        return cv2.resize(picture, (picture.shape[1] // step, picture.shape[0] // step), interpolation=cv2.INTER_AREA)
+
+    def more(picture: np.ndarray) -> np.ndarray:
+        return cv2.resize(picture, (picture.shape[1] * step, picture.shape[0] * step), interpolation=cv2.INTER_LINEAR)
+
+    # Everything named small_ has one value for four by four pixels.
+    soft = fine / step
+    real = crop[:height, :width].astype(np.float32)
+    free = (hole[:height, :width] == 0).astype(np.float32)
+    kept = real * free[..., None]
+    small_kept, small_free = less(kept), less(free)
+    small_share = cv2.GaussianBlur(small_free, (0, 0), soft)
+    small_smooth = cv2.GaussianBlur(small_kept, (0, 0), soft) / (small_share + 1e-3)[..., None]
+    small_wide = _soft(small_kept, soft * 3) / (_soft(small_free, soft * 3) + 1e-3)[..., None]
+    detail = kept - more(small_smooth) * free[..., None]
+    # An edge between two things is not texture, and would draw a line into the paint.
+    edge = cv2.dilate(np.abs(small_smooth - small_wide).max(axis=2), np.ones((int(soft) | 1,) * 2, np.uint8))
+    fair = np.exp(-((edge / (4 + small_smooth.mean(axis=2) * 0.2)) ** 2)) * small_free * np.clip(small_share * 2 - 1, 0, 1)
+    square = cv2.multiply(detail, detail)
+    strength = cv2.GaussianBlur(less(square).mean(axis=2), (0, 0), soft * 1.5)
+    strength /= cv2.GaussianBlur(small_free, (0, 0), soft * 1.5) + 1e-3
+
+    # Only a real texture, such as grass, is strong everywhere. On skin or a floor the detail is a few folds and joints,
+    # and copies of those show more than the smooth paint does.
+    around = _soft(small_free, soft * 3) + 1e-3
+    power = _soft(less(square).mean(axis=2), soft * 3) / around
+    level = _soft(less(cv2.absdiff(detail, np.zeros_like(detail))).mean(axis=2), soft * 3) / around
+    dense = level**2 / (power + 1e-3)  # 0.64 for even noise, and much less for a few lines.
+    # The weakest place around counts, so that a shoe on a smooth floor does not make a texture of the floor.
+    known = cv2.GaussianBlur(small_free, (0, 0), soft * 1.5)
+    strong = np.sqrt(strength) / (small_smooth.mean(axis=2) + 15)
+    strong[known < 0.4] = 1.0
+    strong = cv2.erode(strong, np.ones((int(soft * 7) | 1,) * 2, np.uint8))
+    fair *= np.clip((strong - 0.14) / 0.05, 0, 1) * np.clip((dense - 0.4) / 0.1, 0, 1)
+
+    part = mix[inside]
+    small_base = cv2.GaussianBlur(less(mix[inside]), (0, 0), soft)
+    own = part - more(small_base)
+    light = small_base.mean(axis=2)
+    small_size = light.shape
+    total, squares = np.zeros_like(part), np.full(small_size, 0.01, np.float32)
+    energy, shares, most = (np.zeros(small_size, np.float32) for _ in range(3))
+    for down, right in offsets:
+        down, right = round(down / step) * step, round(right / step) * step
+        # The part of the hole whose donor lies inside the crop.
+        a, b = max(y0, -down), min(y1, height - down)
+        c, d = max(x0, -right), min(x1, width - right)
+        if a >= b or c >= d:
+            continue
+        to = (slice((a - y0) // step, (b - y0) // step), slice((c - x0) // step, (d - x0) // step))
+        source = (slice((a + down) // step, (b + down) // step), slice((c + right) // step, (d + right) // step))
+        gap = small_smooth[source] - small_base[to]
+        lighter = gap.mean(axis=2)
+        # Another colour says more than another brightness: grass in the shade is still grass, a grey box is not.
+        # In dark places a small difference already means another material.
+        apart = np.abs(lighter) + 1.5 * np.abs(gap - lighter[..., None]).max(axis=2)
+        # The first donors count most. Many equal ones would turn into noise.
+        weight = np.exp(-((apart / (3 + light[to] * 0.15)) ** 2)) * fair[source] * (1.02 - most[to])
+        if weight.max() < 0.02:
+            continue
+        most[to] = np.maximum(most[to], np.clip(weight * 1.5, 0, 1))
+        big = more(weight)
+        total[a - y0 : b - y0, c - x0 : d - x0] += cv2.multiply(
+            detail[a + down : b + down, c + right : d + right], cv2.merge([big, big, big])
+        )
+        squares[to] += weight**2
+        energy[to] += strength[source] * weight
+        shares[to] += weight
+    # The real picture beside the hole must not count as detail of the paint.
+    painted = (hole[y0:y1, x0:x1] > 0).astype(np.float32)
+    there = cv2.GaussianBlur(less(cv2.multiply(own, own)).mean(axis=2) * less(painted), (0, 0), soft * 1.5)
+    there /= cv2.GaussianBlur(less(painted), (0, 0), soft * 1.5) + 1e-3
+    missing = np.sqrt(np.clip(1 - there / (energy / (shares + 1e-6) + 1e-3), 0, 1))
+    missing *= cv2.GaussianBlur(np.clip(most * 3, 0, 1), (0, 0), soft * 0.5)
+    # Mixed textures cancel each other out, so they are scaled back to full strength.
+    out = mix.copy()
+    texture = total * more(missing / np.sqrt(squares))[..., None]
+    # Single dots and thin lines stand far out from the brightness around them, most of all in dark places.
+    most_allowed = more(2 + light * 0.45)[..., None]
+    out[inside] += np.clip(texture, -most_allowed, most_allowed)
+    return out
 
 
 def _movement(one: np.ndarray, two: np.ndarray, hole: np.ndarray, shrink: float) -> np.ndarray:
