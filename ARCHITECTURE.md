@@ -13,7 +13,9 @@ Browser UI  →  FastAPI  →  Job worker (one job at a time)
                               └─ Stage 4 Editor       pacing, captions, NVENC/x264
 ```
 
-Jobs are persisted as JSON under `data/jobs/`. Exports land in `exports/<job_id>/<lang>/`.
+Jobs are persisted as JSON under `data/jobs/`. Each job also writes `checkpoint.json` and keeps finished stage files. A shutdown marks a running job interrupted; Resume reuses those files. Exports land in `exports/<job_id>/<lang>/`.
+
+Before analysis, an optional source-frame pass (`studio/source_frame.py`) finds the original footage inside another channel's template, writes `source_detect.jpg`, and crops or covers overlays when the guess is confident.
 
 ## Sequential VRAM manager
 

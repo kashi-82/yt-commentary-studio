@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
-from studio import cache, llm
+from studio import cache, checkpoint, llm
 from studio.align import align_words
 from studio.analysis import analyze_source
 from studio.commentary import (
@@ -31,6 +31,7 @@ from studio.ffmpeg_tools import JobCancelled, raise_if_cancelled
 from studio.link_import import download, site_name
 from studio.mastering import master_voice
 from studio.old_captions import Band, clean_in_own_process
+from studio.source_frame import Detection, prepare_source_safe
 from studio.schemas import AnalysisResult, JobOptions, JobRecord, ScriptPackage
 from studio.subject import find_subject
 from studio.templates import AUTO, TEMPLATES, Template, choose_template, get_template, variant
@@ -62,6 +63,7 @@ class _Run:
         self._amount = job.progress
         self.template: Template = TEMPLATES["Classic"]
         self.old_band: Band | None = None
+        self.source_clean: Detection | None = None
         self.plan: Plan | None = None
         job.timings = {}
         job.warnings = []
@@ -119,6 +121,9 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
     work = settings.jobs_dir / job.id
     work.mkdir(parents=True, exist_ok=True)
     source = _source(run)
+    checkpoint.mark(job.id, "download", path=str(source), name=job.source_name)
+    if options.strip_source_template:
+        source = _strip_template(run, source, work)
     export_root = settings.export_dir / job.id
     export_root.mkdir(parents=True, exist_ok=True)
     languages = options.languages or ["en"]
@@ -136,6 +141,7 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
         if options.enable_vision:
             _look(run, folder, analysis)
         cache.save_analysis(work, analysis)
+        checkpoint.mark(job.id, "analysis", folder=str(folder))
         run.template = _template(run, analysis, work)
         # English first, because the other languages retell it.
         ordered = sorted(languages, key=lambda code: iso_of(code) != "en")
@@ -143,13 +149,16 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
             run.step("commentary", 0.34 + 0.16 * index / len(ordered), f"Stage 2 — writing {language} commentary")
             with run.timed("script"):
                 packages[language] = _script(run, analysis, language, options, packages)
+            checkpoint.mark(job.id, "commentary", languages=list(packages))
         _remember(run, packages[ordered[0]])
     vram_manager.release()
 
     if options.review_script and not job.approved:
         raise ReviewNeeded()
 
-    if options.replace_old_captions:
+    # A successful template strip already covered overlay captions on the footage.
+    covered = bool(run.source_clean and not run.source_clean.fallback and run.source_clean.covered)
+    if options.replace_old_captions and not covered:
         source = _without_old_captions(run, source, folder)
 
     outputs: dict = {"export_root": str(export_root), "languages": {}}
@@ -179,12 +188,54 @@ def _source(run: _Run) -> Path:
     """The uploaded file, or the video behind the job's link."""
     job = run.job
     if job.source_url and not (job.source_path and Path(job.source_path).exists()):
-        run.step("download", 0.02, f"Downloading the video from {site_name(job.source_url)}")
-        with run.timed("download"):
-            path, title = download(job.source_url, settings.upload_dir / job.id, run.log)
-        job.source_path, job.source_name = str(path), title
-        run.log(f"Downloaded {title}")
+        reused = _reuse_download(job.id)
+        if reused:
+            job.source_path = str(reused)
+            run.log("Reused the video already downloaded for this job")
+        else:
+            run.step("download", 0.02, f"Downloading the video from {site_name(job.source_url)}")
+            with run.timed("download"):
+                path, title = download(job.source_url, settings.upload_dir / job.id, run.log)
+            job.source_path, job.source_name = str(path), title
+            run.log(f"Downloaded {title}")
     return Path(job.source_path)
+
+
+def _reuse_download(job_id: str) -> Path | None:
+    """A finished download left by an earlier run. Partial files are ignored."""
+    folder = settings.upload_dir / job_id
+    if not folder.exists():
+        return None
+    from studio.link_import import VIDEO_TYPES
+
+    ready = [
+        path
+        for path in folder.iterdir()
+        if path.suffix.lower() in VIDEO_TYPES and not path.name.startswith("part_") and checkpoint.file_ready(path)
+    ]
+    return max(ready, key=lambda path: path.stat().st_size) if ready else None
+
+
+def _strip_template(run: _Run, source: Path, work: Path) -> Path:
+    run.step("clean", 0.03, "Looking for another channel's frame, bars and text")
+    with run.timed("source frame"):
+        try:
+            cleaned, run.source_clean = prepare_source_safe(source, work, run.log)
+            checkpoint.mark(
+                run.job.id,
+                "source_frame",
+                path=str(cleaned),
+                fallback=run.source_clean.fallback,
+                preview=run.source_clean.preview,
+            )
+            return cleaned
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            run.log(f"{WARNING} the source template could not be removed: {exc}")
+            return source
+        finally:
+            vram_manager.release()
 
 
 def _template(run: _Run, analysis: AnalysisResult, work: Path) -> Template:
@@ -389,6 +440,14 @@ def _produce(
             run.log(f"{WARNING} the strong language model is missing, so the {language} script is weak. Run: ollama pull {settings.ollama_language_model}")
     run.step("voice", base, f"Stage 3 — recording {language} voice")
     raw_wav = lang_dir / "voice_raw.wav"
+    progress_note = lang_dir / "voice_progress.json"
+    if progress_note.exists():
+        try:
+            kept = json.loads(progress_note.read_text(encoding="utf-8"))
+            if kept.get("done"):
+                run.log(f"Keeping {kept['done']} of {kept.get('total', '?')} recorded lines from the last run")
+        except (OSError, ValueError, TypeError):
+            pass
     with run.timed("voice"):
         synth = record_lines(
             router,
@@ -401,6 +460,7 @@ def _produce(
             log=run.log,
         )
         run.log(f"{language} voice engine={synth.engine} voice={synth.voice} duration={synth.duration:.2f}s")
+        checkpoint.mark(run.job.id, f"voice:{language}", path=str(raw_wav), lines=len(package.cues))
         vram_manager.release()
 
     run.step("master", base + share * 0.25, f"Mastering {language} voice to broadcast loudness")
@@ -469,6 +529,7 @@ def _produce(
         duration=duration,
     )
     cache.write_atomic(done_file, json.dumps({"key": key, "outputs": rendered}, ensure_ascii=False))
+    checkpoint.mark(run.job.id, f"render:{language}", outputs=rendered)
     return rendered
 
 

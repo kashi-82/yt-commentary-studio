@@ -176,6 +176,8 @@ class JobOptions(BaseModel):
     caption_style_shorts: CaptionStyle = "Bold Word-Highlight Karaoke"
     template: EditTemplate = "Classic"
     replace_old_captions: bool = True
+    # Crop away a source video's own frame, bars and overlay text, then edit into our template.
+    strip_source_template: bool = True
     remove_vocals: bool = True
     duck_ambient: bool = True
     background_music: str | None = None

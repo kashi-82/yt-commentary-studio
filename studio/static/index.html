@@ -35,6 +35,7 @@
     <div class="hw" id="hwCard">Checking hardware…</div>
     <p id="revisionLabel">Checking version…</p>
     <details id="updateChanges" hidden open><summary>What is new</summary><ul></ul></details>
+    <label class="switch"><input type="checkbox" id="autoResume" checked /><span>Resume interrupted jobs<small>After a shutdown or crash, continue from the last finished step</small></span></label>
     <label class="cookie-setting">YouTube cookies
       <select id="cookieBrowser">
         <option value="auto">Use this PC's browser only if needed</option>
@@ -73,6 +74,11 @@
             <span id="fileName">MP4, MOV, MKV or WEBM. Each video becomes its own job.</span>
           </label>
           <ul class="files" id="fileList" hidden></ul>
+          <div class="source-check" id="sourceCheck" hidden>
+            <button type="button" class="ghost" id="checkSource">Check source frame</button>
+            <p class="hint" id="sourceCheckNote">Shows the footage the studio would keep, and the text it found.</p>
+            <img id="sourceCheckImage" alt="Detected footage region and text boxes" hidden />
+          </div>
         </section>
 
         <section class="block" id="s-format">
@@ -137,6 +143,7 @@
             <li data-stage="render"><span>4</span>Render</li>
           </ol>
           <p id="jobMessage" class="hint"></p>
+          <img id="jobDetect" class="detect-frame" alt="Detected source footage and text" hidden />
           <div class="job-actions" id="jobActions"></div>
           <ul class="warnings" id="jobWarnings" hidden></ul>
           <details class="log-drawer">
@@ -284,6 +291,7 @@
         </div>
         <div class="switches">
           <label class="switch"><input type="checkbox" id="notes" /><span>Facts on screen<small>Short notes with a size, name or rule while you talk</small></span></label>
+          <label class="switch"><input type="checkbox" id="stripTemplate" checked /><span>Remove the source video's own template<small>Crops away another channel's bars, frame and border text, covers leftover titles and captions, then edits the clean footage into your template</small></span></label>
           <label class="switch"><input type="checkbox" id="replaceOld" checked /><span>Replace captions already in the video<small>Removes the old ones, rebuilds the picture behind them and puts yours there. Logos and channel names stay</small></span></label>
         </div>
         <h3>Sound and color</h3>

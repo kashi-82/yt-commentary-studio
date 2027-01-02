@@ -22,19 +22,30 @@ class JobCancelled(RuntimeError):
 
 # The studio runs one job at a time, so one flag covers its worker threads too.
 _cancel_flag = threading.Event()
+_pause_flag = threading.Event()
 
 
 def request_cancel() -> None:
     _cancel_flag.set()
 
 
+def request_pause() -> None:
+    _pause_flag.set()
+    _cancel_flag.set()
+
+
 def clear_cancel() -> None:
     _cancel_flag.clear()
+    _pause_flag.clear()
+
+
+def pause_requested() -> bool:
+    return _pause_flag.is_set()
 
 
 def raise_if_cancelled() -> None:
     if _cancel_flag.is_set():
-        raise JobCancelled("Cancelled")
+        raise JobCancelled("Paused" if _pause_flag.is_set() else "Cancelled")
 
 
 def run_process(cmd: Sequence[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
