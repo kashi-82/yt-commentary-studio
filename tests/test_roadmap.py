@@ -39,7 +39,7 @@ def story() -> tuple[list[EditCue], list[WordTiming]]:
     return cues, words
 
 
-def test_hook_is_spoken_first_and_shows_the_ending() -> None:
+def test_hook_is_spoken_first_and_footage_stays_in_order() -> None:
     cues, words = story()
     package = retime_package(
         ScriptPackage(language="en-US", style="Documentary", hook="", script="", title="T", description="D", cues=cues)
@@ -49,7 +49,9 @@ def test_hook_is_spoken_first_and_shows_the_ending() -> None:
     synced = sync_cues_to_voice(package.cues, words, total, 30.0)
     assert synced[1].start == pytest.approx(words[5].start)
     shots = plan_visual_shots(synced, source_duration=30.0, vo_duration=total, words=words)
-    assert shots[0].source_start >= 26.0
+    assert shots[0].source_start == 0.0
+    for before, after in zip(shots, shots[1:]):
+        assert after.source_start + 0.02 >= before.source_end
     assert shots[0].start == 0 and shots[-1].end == total
     for before, after in zip(shots, shots[1:]):
         assert after.start == pytest.approx(before.end)
@@ -358,7 +360,14 @@ def test_link_job_downloads_once_and_continues(studio_dirs: Path, synthetic_vide
     store = JobStore()
     job = store.create(None, "youtu.be", JobOptions(), source_url="https://youtu.be/x")
     assert "no connection" in wait_for(store, job.id, "failed").error
-    store.retry(job.id)
+    for _ in range(40):
+        try:
+            store.retry(job.id)
+            break
+        except JobStateError:
+            time.sleep(0.05)
+    else:
+        raise AssertionError("the failed job never became idle")
     done = wait_for(store, job.id, "completed")
     assert done.source_name == "My clip" and Path(done.outputs["file"]).exists()
     store.retry(job.id, new_script=True)

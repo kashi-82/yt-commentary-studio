@@ -87,7 +87,17 @@ def render_language_outputs(
     fps = fps or settings.output_fps
     vo_duration = media_duration(commentary_wav)
     source_duration = max(source_duration, 0.4)
+    from studio.edit_guard import assign_source_windows, trim_voice_to_footage, validate_shots
+
     cues = sync_cues_to_voice(package.cues, words, vo_duration, source_duration)
+    if vo_duration > source_duration + 0.05:
+        cues, words, fitted = trim_voice_to_footage(cues, words, source_duration)
+        trimmed = work_dir / "voice_fit.wav"
+        run_ffmpeg(["-i", str(commentary_wav), "-t", f"{fitted:.3f}", "-acodec", "pcm_s16le", str(trimmed)])
+        commentary_wav = trimmed
+        vo_duration = fitted
+        log("The voiceover was longer than the footage, so it ends on the last complete line that fits")
+    cues = assign_source_windows(cues, source_duration)
     shots = plan_visual_shots(
         cues,
         source_duration=source_duration,
@@ -95,6 +105,7 @@ def render_language_outputs(
         words=words,
         pace=(2.6 if output_format == "shorts" else 3.4) * template.pace,
     )
+    validate_shots(shots, source_duration)
 
     mixed = work_dir / "mix.wav"
     mix_commentary(
@@ -314,6 +325,11 @@ def render_language_outputs(
         outputs["shorts"] = str(short_path)
         outputs["captions_shorts"] = str(ass_short)
 
+    for name in ("long", "shorts"):
+        if outputs.get(name) and media_duration(outputs[name]) + 0.2 < vo_duration:
+            raise RuntimeError("The video ended before the voice finished.")
+    if words and words[-1].end > vo_duration + 0.2:
+        raise RuntimeError("The last spoken word is cut off.")
     return outputs
 
 
@@ -492,9 +508,39 @@ def plan_visual_shots(
     words: list[WordTiming] | None = None,
     pace: float = 3.2,
 ) -> list[EditCue]:
-    """Walk the full source timeline in 2.5–4.5s live beats. Never freeze a frame."""
+    """Cut where the narration moves on. Footage stays in order, unique, and at its own speed."""
+    from studio.edit_guard import assign_source_windows, validate_shots
+
     vo_duration = max(vo_duration, 0.4)
     source_duration = max(source_duration, 0.4)
+    if not cues:
+        cues = [EditCue(start=0.0, end=vo_duration, source_start=0.0, source_end=min(vo_duration, source_duration), narration="")]
+    cues = assign_source_windows(cues, source_duration)
+    shots: list[EditCue] = []
+    for cue in cues:
+        length = max(cue.end - cue.start, 0.2)
+        count = max(int(round(length / max(pace, 1.2))), 1)
+        for step in range(count):
+            start = cue.start + length * step / count
+            end = cue.start + length * (step + 1) / count
+            src = cue.source_start + (start - cue.start)
+            shots.append(
+                cue.model_copy(
+                    update={
+                        "start": start,
+                        "end": end,
+                        "source_start": src,
+                        "source_end": src + (end - start),
+                        "chapter": cue.chapter if step == 0 else None,
+                    }
+                )
+            )
+    if shots:
+        shots[0].start = 0.0
+        shots[-1].end = min(vo_duration, shots[-1].end)
+        shots[-1].source_end = shots[-1].source_start + (shots[-1].end - shots[-1].start)
+    validate_shots(shots, source_duration)
+    return shots
     if cues and words and all(cue.word_count for cue in cues):
         story = _plan_story_shots(
             cues, source_duration=source_duration, vo_duration=vo_duration, words=words, pace=pace
@@ -595,12 +641,12 @@ def build_visual_timeline(
     edges = [round(shot.start * fps) for shot in shots] + [max(round(duration * fps), 1)]
 
     lengths = [max(edges[index + 1] - edges[index], 2) for index in range(len(shots))]
-    joins = _plan_joins(shots, lengths, template, fps)
+    joins = [("", 0) for _ in shots]
 
     def render(index: int) -> Path:
         shot = shots[index]
-        # The next shot blends over these extra frames, so the cuts stay on time.
-        frames = lengths[index] + (joins[index + 1][1] if index + 1 < len(shots) else 0)
+        # Each shot reads only its own source range, so a transition cannot replay the next shot.
+        frames = lengths[index]
         clip = clip_dir / f"clip_{index:03d}.mp4"
         wanted = frames / fps
         if file_ready(clip) and abs(media_duration(clip) - wanted) < 0.2:
@@ -634,7 +680,9 @@ def build_visual_timeline(
     built.replace(dest)
     actual = media_duration(dest)
     if actual + 0.12 < duration:
-        # Fill any shortfall with more live source footage, never a cloned still.
+        raise RuntimeError("The picture ended before the voice. Footage is not repeated to fill the gap.")
+    return dest
+    if actual + 0.12 < duration:
         extra = dest.with_name("visual_tail.mp4")
         tail_shot = EditCue(
             start=0.0,
@@ -921,9 +969,9 @@ def _render_live_clip(
     energy: float = 1.0,
 ) -> None:
     read_dur = max(target_duration + 0.12, 0.35)
-    src_start = min(max(shot.source_start, 0.0), max(source_duration - 0.2, 0.0))
-    if src_start + read_dur > source_duration:
-        src_start = max(0.0, source_duration - read_dur)
+    src_start = min(max(shot.source_start, 0.0), max(source_duration - 0.05, 0.0))
+    if src_start + target_duration > source_duration + 0.08:
+        raise RuntimeError("This shot needs footage past the end of the source, and earlier shots are not replayed.")
     zoom = 1.15 if shot.punch_in else max(min(shot.zoom, 1.15), 1.06)
     pan = shot.pan or "center"
     vf = _ken_burns_filter(src_w, src_h, fps, zoom, pan, target_duration, punch_in=shot.punch_in, energy=energy)
@@ -943,26 +991,7 @@ def _render_live_clip(
     run_ffmpeg(args)
     actual = media_duration(dest)
     if actual + 0.08 < target_duration:
-        # Source window ran out of frames: loop live footage instead of cloning a still.
-        looped = dest.with_name(dest.stem + "_loop.mp4")
-        run_ffmpeg(
-            [
-                "-stream_loop",
-                "2",
-                "-ss",
-                f"{src_start:.3f}",
-                "-t",
-                f"{max(source_duration - src_start, 0.4):.3f}",
-                "-i",
-                str(source),
-                "-vf",
-                f"{vf},trim=duration={target_duration:.3f},setpts=PTS-STARTPTS",
-                "-an",
-                *CLIP_CODEC,
-                str(looped),
-            ]
-        )
-        shutil.move(looped, dest)
+        raise RuntimeError("A shot ran out of source frames. Earlier footage is not looped to fill it.")
 
 
 def _ken_burns_filter(

@@ -49,8 +49,8 @@ from studio.vram import unload_ollama, vram_manager
 ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
-SCRIPT_VERSION = 5
-RENDER_VERSION = 6  # 6: the footage is cut out of its old layout and put in the studio's own frame.
+SCRIPT_VERSION = 6  # 6: the hook stays on the opening footage, and the script fits the clip.
+RENDER_VERSION = 7  # 7: footage stays unique, in order, and cut to the spoken lines.
 THUMBNAIL_VERSION = 1
 
 
@@ -529,6 +529,10 @@ def _produce(
     voice_id = options.voices.get(language) or default_voice_id(language)
     voice_id = with_mood(voice_id, options.voice_mood, options.style)
 
+    from studio.edit_guard import fit_script_to_footage
+
+    package = fit_script_to_footage(package, analysis.duration)
+    save_script(run.job.id, package, key=_script_key(run.job.id, language) or "edited")
     skip = {"languages", "voices", "review_script", "brief", "make_thumbnails"}
     template, automatic = run.template, options.template == AUTO
     key = cache.digest(RENDER_VERSION, repr(template), options.replace_old_captions and (CAPTIONS_VERSION, FOOTAGE_VERSION),

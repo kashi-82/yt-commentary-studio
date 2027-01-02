@@ -357,7 +357,7 @@ def build_fallback_cues(analysis: AnalysisResult, package: ScriptPackage) -> lis
         scene = scenes[min(i, len(scenes) - 1)] if i < len(scenes) else scenes[-1]
         if i >= len(scenes):
             # Extra beats continue through the last stretch instead of freezing one scene.
-            scene = scenes[i % len(scenes)]
+            scene = scenes[-1]
         units = max(spoken_units(line, package.language), 4)
         dur = max(units / words_per_second(package.language), 1.6)
         source_start = scene.start if i < len(scenes) else min(scene.start, source_duration - 0.4)
@@ -386,7 +386,7 @@ def build_fallback_cues(analysis: AnalysisResult, package: ScriptPackage) -> lis
             span = source_duration / len(cues)
             for index, cue in enumerate(cues):
                 cue.source_start = min(index * span, max(source_duration - 0.4, 0.0))
-                cue.source_end = source_duration if index == len(cues) - 1 else min(source_duration, (index + 1) * span + 0.15)
+                cue.source_end = source_duration if index == len(cues) - 1 else min(source_duration, (index + 1) * span)
     return cues
 
 
@@ -1218,15 +1218,14 @@ def _package_from_beats(
     beats: list[dict[str, Any]],
 ) -> ScriptPackage:
     duration = max(analysis.duration, 1.0)
-    # The hook plays over the ending, so the first thing on screen is the result.
-    tail = min(max(duration * 0.12, 2.0), 5.0)
+    # The hook is spoken first, over the opening footage, so the story stays in order.
     cues = [
         EditCue(
             role="hook",
             start=0.0,
             end=0.0,
-            source_start=max(duration - tail, 0.0),
-            source_end=duration,
+            source_start=0.0,
+            source_end=min(duration, 4.0),
             narration=hook,
             punch_in=True,
             pan="center",

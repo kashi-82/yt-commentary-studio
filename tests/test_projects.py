@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -87,3 +88,7 @@ def test_open_folder_reports_the_project_path(studio_dirs: Path) -> None:
     opened = client.post("/api/jobs/folder1/open-folder")
     assert opened.status_code == 200
     assert opened.json()["path"] == job.project_dir
+    for _ in range(80):
+        if store.get("folder1").status not in {"queued", "running"}:
+            break
+        time.sleep(0.05)
