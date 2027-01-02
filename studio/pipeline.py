@@ -50,7 +50,7 @@ ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
 SCRIPT_VERSION = 6  # 6: the hook stays on the opening footage, and the script fits the clip.
-RENDER_VERSION = 7  # 7: footage stays unique, in order, and cut to the spoken lines.
+RENDER_VERSION = 8  # 8: the voice is fitted to the footage length.
 THUMBNAIL_VERSION = 1
 
 
@@ -575,6 +575,30 @@ def _produce(
             log=run.log,
         )
         run.log(f"{language} voice engine={synth.engine} voice={synth.voice} duration={synth.duration:.2f}s")
+        from studio.commentary import target_word_count
+        from studio.edit_guard import MAX_FIT_SPEED, fit_speed, voice_fits
+
+        target_words = target_word_count(analysis.duration, language, options.voice_speed)
+        run.log(
+            f"Footage {analysis.duration:.1f}s. Script target {target_words} words. "
+            f"Raw voice {synth.duration:.1f}s."
+        )
+        if not voice_fits(synth.duration, analysis.duration):
+            run.log("The raw voice is too long even at the fastest natural speed, so the script is shortened and recorded again")
+            package = fit_script_to_footage(package, analysis.duration / MAX_FIT_SPEED)
+            save_script(run.job.id, package, key=_script_key(run.job.id, language) or "edited")
+            synth = record_lines(
+                router,
+                package.cues,
+                raw_wav,
+                language=language,
+                voice_id=voice_id,
+                allow_fallback=options.allow_fallback_tts,
+                speed=options.voice_speed,
+                log=run.log,
+            )
+            run.log(f"Raw voice after the shorter script {synth.duration:.1f}s.")
+        run.log(f"Applied speed {fit_speed(synth.duration, analysis.duration):.2f}x.")
         checkpoint.mark(run.job.id, f"voice:{language}", path=str(raw_wav), lines=len(package.cues))
         vram_manager.release()
 

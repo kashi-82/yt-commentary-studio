@@ -32,7 +32,8 @@ def test_plan_keeps_order_and_never_reuses_a_range() -> None:
     assert shots[0].source_start == 0.0
     assert shots[0].source_start < shots[-1].source_start
     assert shots[0].start == 0.0
-    assert shots[-1].end == pytest.approx(10)
+    assert shots[-1].end == pytest.approx(30)
+    assert shots[-1].source_end == pytest.approx(30)
     for before, after in zip(shots, shots[1:]):
         assert after.source_start + 0.02 >= before.source_end
         assert after.start == pytest.approx(before.end)
