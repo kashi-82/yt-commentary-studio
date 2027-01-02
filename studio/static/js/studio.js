@@ -846,6 +846,7 @@ function readOptions() {
     vary: document.getElementById("vary").checked,
     marker: document.getElementById("marker").value,
     headline: document.getElementById("headline").value,
+    layout: document.getElementById("layout").value,
     notes: document.getElementById("notes").checked,
     credit: document.getElementById("credit").value.trim(),
     watermark: document.getElementById("watermark").value.trim(),
@@ -870,7 +871,7 @@ function applyOptions(options) {
   };
   const values = {
     reframe: "reframe", fps: "fps", captionColor: "caption_color", sourceRights: "source_rights", voiceMood: "voice_mood",
-    scriptQuality: "script_quality", marker: "marker", headline: "headline", credit: "credit", watermark: "watermark",
+    scriptQuality: "script_quality", marker: "marker", headline: "headline", layout: "layout", credit: "credit", watermark: "watermark",
   };
   Object.entries(checks).forEach(([id, key]) => { document.getElementById(id).checked = Boolean(options[key]); });
   Object.entries(values).forEach(([id, key]) => { document.getElementById(id).value = options[key] ?? ""; });

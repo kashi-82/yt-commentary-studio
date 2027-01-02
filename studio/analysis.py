@@ -22,7 +22,7 @@ from studio.ffmpeg_tools import (
     which_ffmpeg,
     write_silence,
 )
-from studio.hardware import cuda_available
+from studio.hardware import cuda_available, free_vram_mb
 from studio.schemas import AnalysisResult, SceneCut, TranscriptSegment, WordTiming
 from studio.vram import vram_manager
 
@@ -83,6 +83,18 @@ def analyze_source(
     )
 
 
+CARD_MB = 2300  # Free memory on the card that the speech and sound models need.
+
+
+def _card_is_full(log: LogFn) -> bool:
+    """A game or a browser can fill the card. The same work then takes many times longer than on the processor."""
+    room = free_vram_mb()
+    if room is None or room >= CARD_MB:
+        return False
+    log(f"Another program is using the graphics card ({room} MB free), so this step runs on the processor")
+    return True
+
+
 def _whisper(log: LogFn):
     from faster_whisper import WhisperModel
 
@@ -91,6 +103,8 @@ def _whisper(log: LogFn):
     model_name = settings.whisper_model if device == "cuda" else settings.whisper_fallback_model
 
     def _load():
+        if device == "cuda" and _card_is_full(log):
+            return WhisperModel(model_name, device="cpu", compute_type="int8")
         try:
             return WhisperModel(model_name, device=device, compute_type=compute)
         except Exception:
@@ -214,6 +228,7 @@ def separate_ambient(source: Path, work_dir: Path, *, log: LogFn | None = None) 
                 "htdemucs",
                 "--two-stems",
                 "vocals",
+                *(["-d", "cpu"] if cuda_available() and _card_is_full(log) else []),
                 "-o",
                 str(out_dir),
                 str(mix),

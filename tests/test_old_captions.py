@@ -94,7 +94,7 @@ def test_repair_removes_the_words_and_nothing_else(tmp_path: Path, monkeypatch: 
         assert change[:380].mean() < 5, index
     assert not capture.read()[0]
     # The second run reads the saved answer.
-    monkeypatch.setattr(old_captions, "_Finder", None)
+    monkeypatch.setattr(old_captions, "Finder", None)
     assert old_captions.clean_video(source, tmp_path / "cache", lambda _m: None) == (clean, band)
 
 

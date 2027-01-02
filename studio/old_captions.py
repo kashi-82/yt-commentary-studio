@@ -1,7 +1,7 @@
 """Find the captions that are already burned into a video and rebuild the picture behind them.
 
-Only captions are touched: text that keeps changing in one place. A channel name, a logo or
-a sign in the scene stays, because it does not change.
+Only captions are touched: text that keeps changing in one place, and a headline that stands still
+over a moving picture. A channel name or web address, a logo and a sign in the scene stay.
 """
 
 from __future__ import annotations
@@ -22,10 +22,11 @@ from typing import Callable
 import cv2
 import numpy as np
 
+from studio.footage import Cut, saved_cut
 from studio.ffmpeg_tools import raise_if_cancelled, run_process, video_stream, which_ffmpeg
 
 LogFn = Callable[[str], None]
-VERSION = 2  # Raise it when the finder or the repair changes.
+VERSION = 3  # Raise it when the finder or the repair changes.
 SAMPLES = 90
 READ_WIDTH = 540
 CHUNK = 240  # Frames repaired at once. Bigger uses more memory.
@@ -69,7 +70,7 @@ class Band:
         return (self.top + self.bottom) / 2
 
 
-class _Finder:
+class Finder:
     def __init__(self) -> None:
         from rapidocr import RapidOCR
 
@@ -172,7 +173,55 @@ def _spread(values: np.ndarray) -> float:
     return float(np.percentile(values, 80) - np.percentile(values, 20)) / 2
 
 
-def find_band(source: Path, finder: _Finder) -> Band | None:
+OWNER = re.compile(r"[@©®™]|www|https?|\.(com|net|org|tv|in|pk|co)\b", re.I)
+
+
+def headline_bands(samples: list[list[Line]], pictures: list[np.ndarray]) -> list[Band]:
+    """Words that stand still in the middle of the frame while the picture behind them moves.
+
+    A name that says who made the video is left alone.
+    """
+    groups: list[list[tuple[int, Line]]] = []
+    for index, lines in enumerate(samples):
+        for line in lines:
+            if not 0.015 < line.tall < 0.14 or len(_plain(line.text)) < 3 or abs((line.left + line.right) / 2 - 0.5) > 0.2:
+                continue
+            for group in groups:
+                first = group[0][1]
+                moved = max(abs(line.left - first.left), abs(line.right - first.right), abs(line.top - first.top))
+                if moved < 0.015 and SequenceMatcher(None, _plain(line.text), _plain(first.text)).ratio() > 0.6:
+                    group.append((index, line))
+                    break
+            else:
+                groups.append([(index, line)])
+    found = []
+    for group in groups:
+        seen = sorted({index for index, _ in group})
+        if len(seen) < max(len(samples) * 0.3, 4) or any(OWNER.search(line.text) for _, line in group):
+            continue
+        box = [float(np.median([getattr(line, side) for _, line in group])) for side in ("left", "top", "right", "bottom")]
+        height, width = pictures[0].shape[:2]
+        over = box[3] - box[1]
+        y0, y1 = int(max(box[1] - over, 0) * height), int(min(box[3] + over, 1) * height)
+        x0, x1 = int(box[0] * width), int(box[2] * width)
+        around = np.stack([pictures[index][y0:y1, x0:x1] for index in seen]).astype(np.float32).std(axis=0).mean(axis=2)
+        third = max(around.shape[0] // 4, 1)
+        # A sign in a scene that stands still has still surroundings.
+        if float(np.median(np.concatenate([around[:third], around[-third:]]))) > 9:
+            found.append(Band(box[1], box[3], box[0], box[2], over))
+    joined: list[Band] = []
+    for band in sorted(found, key=lambda item: item.top):
+        if joined and band.top - joined[-1].bottom < band.line * 0.8:
+            last = joined[-1]
+            joined[-1] = Band(last.top, max(last.bottom, band.bottom), min(last.left, band.left), max(last.right, band.right),
+                              max(last.line, band.line))
+        else:
+            joined.append(band)
+    return joined
+
+
+def find_bands(source: Path, finder: Finder, window: tuple[float, float, float, float] = (0, 0, 1, 1)) -> list[Band]:
+    """All places with captions, the main one first. window: the part of the frame to look at, as shares."""
     capture = cv2.VideoCapture(str(source))
     pictures = []
     try:
@@ -184,11 +233,22 @@ def find_band(source: Path, finder: _Finder) -> Band | None:
             capture.set(cv2.CAP_PROP_POS_FRAMES, int(stamp))
             ok, frame = capture.read()
             if ok:
-                pictures.append(_narrow(frame, READ_WIDTH if frame.shape[0] > frame.shape[1] else 960))
+                height, width = frame.shape[:2]
+                frame = frame[int(window[1] * height) : int(window[3] * height), int(window[0] * width) : int(window[2] * width)]
+                pictures.append(_narrow(frame, 960 if frame.shape[1] > frame.shape[0] * 1.3 else READ_WIDTH))
     finally:
         capture.release()
     with ThreadPoolExecutor(max_workers=3) as pool:
-        return caption_band(list(pool.map(finder.read, pictures)))
+        samples = list(pool.map(finder.read, pictures))
+    bands = []
+    for _ in range(2):
+        band = caption_band(samples)
+        if not band:
+            break
+        bands.append(band)
+        samples = [[line for line in lines if not band.top - band.line * 0.3 < line.middle < band.bottom + band.line * 0.3]
+                   for lines in samples]
+    return bands + headline_bands(samples, pictures)
 
 
 def _narrow(frame: np.ndarray, width: int) -> np.ndarray:
@@ -200,8 +260,8 @@ def _saved(source: Path, folder: Path) -> tuple[Path, Band | None] | None:
     clean = folder / "no_captions.mp4"
     try:
         saved = json.loads((folder / "old_captions.json").read_text(encoding="utf-8"))
-        if saved["version"] == VERSION and (not saved["band"] or clean.exists()):
-            band = Band(**saved["band"]) if saved["band"] else None
+        if saved["version"] == VERSION and (not saved["bands"] or clean.exists()):
+            band = Band(**saved["bands"][0]) if saved["bands"] else None
             return (clean if band else source), band
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -217,9 +277,28 @@ def clean_in_own_process(source: Path, folder: Path, log: LogFn) -> tuple[Path, 
     saved = _saved(source, folder)
     if saved:
         return saved
+    _own_process("studio.old_captions", source, folder, log, unfinished="no_captions.part.mp4")
+    saved = _saved(source, folder)
+    if not saved:
+        raise RuntimeError("the cleaned video was not written")
+    return saved
+
+
+def footage_in_own_process(source: Path, folder: Path, log: LogFn) -> tuple[Path, Cut]:
+    """only_footage in a separate program, which also gives its memory back."""
+    saved = saved_cut(source, folder)
+    if not saved:
+        _own_process("studio.footage", source, folder, log, unfinished="footage.part.mp4")
+        saved = saved_cut(source, folder)
+    if not saved:
+        raise RuntimeError("the footage was not written")
+    return saved
+
+
+def _own_process(module: str, source: Path, folder: Path, log: LogFn, *, unfinished: str) -> None:
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
     child = subprocess.Popen(
-        [sys.executable, "-m", "studio.old_captions", str(source), str(folder)],
+        [sys.executable, "-m", module, str(source), str(folder)],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
@@ -243,13 +322,11 @@ def clean_in_own_process(source: Path, folder: Path, log: LogFn) -> tuple[Path, 
             child.kill()
             child.wait()
         try:
-            (folder / "no_captions.part.mp4").unlink(missing_ok=True)
+            (folder / unfinished).unlink(missing_ok=True)
         except OSError:
             pass  # FFmpeg may still be closing it. The next run writes over it.
-    saved = _saved(source, folder)
-    if child.returncode or not saved:
-        raise RuntimeError(last[-300:] or f"the repair stopped with code {child.returncode}")
-    return saved
+    if child.returncode:
+        raise RuntimeError(last[-300:] or f"the work stopped with code {child.returncode}")
 
 
 def clean_video(source: Path, folder: Path, log: LogFn) -> tuple[Path, Band | None]:
@@ -259,26 +336,31 @@ def clean_video(source: Path, folder: Path, log: LogFn) -> tuple[Path, Band | No
     if saved:
         return saved
     folder.mkdir(parents=True, exist_ok=True)
-    finder = _Finder()
-    band = find_band(source, finder)
-    if band:
+    finder = Finder()
+    bands = find_bands(source, finder)
+    if bands:
         log("Found captions in the video. Rebuilding the picture behind them")
-        temp = clean.with_name("no_captions.part.mp4")
+        temp, before = clean.with_name("no_captions.part.mp4"), clean.with_name("no_captions.step.mp4")
         try:
-            _repair(source, temp, band, finder, log)
-            temp.replace(clean)
+            current = source
+            for band in bands:
+                _repair(current, temp, band, finder, log)
+                temp.replace(before)
+                current = before
+            before.replace(clean)
         finally:
             temp.unlink(missing_ok=True)
+            before.unlink(missing_ok=True)
     else:
         log("No old captions found in the video")
-    note.write_text(json.dumps({"version": VERSION, "band": asdict(band) if band else None}), encoding="utf-8")
-    return (clean if band else source), band
+    note.write_text(json.dumps({"version": VERSION, "bands": [asdict(band) for band in bands]}), encoding="utf-8")
+    return (clean if bands else source), bands[0] if bands else None
 
 
 # --- Repair -----------------------------------------------------------------
 
 
-def _repair(source: Path, dest: Path, band: Band, finder: _Finder, log: LogFn) -> None:
+def _repair(source: Path, dest: Path, band: Band, finder: Finder, log: LogFn) -> None:
     from studio.inpaint import Painter
 
     first = run_process([which_ffmpeg(), "-v", "error", "-i", str(source), "-frames:v", "1", "-f", "image2pipe",
@@ -380,7 +462,7 @@ def _cuts(frames: list[np.ndarray]) -> list[int]:
     return cuts
 
 
-def _holes(crops: list[np.ndarray], room: _Room, finder: _Finder, fps: float) -> np.ndarray:
+def _holes(crops: list[np.ndarray], room: _Room, finder: Finder, fps: float) -> np.ndarray:
     """A mask per frame that covers the old caption with its outline and shadow."""
     width, height = room.frame
     # A small picture is enough to find text, and finding is the slowest step on the processor.
@@ -427,7 +509,7 @@ def _patch(hole: np.ndarray) -> tuple[slice, slice] | None:
 
 
 def _repair_frames(
-    frames: list[np.ndarray], cuts: list[int], room: _Room, finder: _Finder, painter, fps: float
+    frames: list[np.ndarray], cuts: list[int], room: _Room, finder: Finder, painter, fps: float
 ) -> None:
     crops = [room.cut(frame).copy() for frame in frames]
     holes = _holes(crops, room, finder, fps)

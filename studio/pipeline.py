@@ -29,10 +29,12 @@ from studio.commentary import (
 from studio.config import settings
 from studio.editor import render_language_outputs
 from studio.ffmpeg_tools import JobCancelled, raise_if_cancelled
+from studio.footage import VERSION as FOOTAGE_VERSION
+from studio.footage import Cut
 from studio.link_import import download, site_name
 from studio.mastering import master_voice
 from studio.old_captions import VERSION as CAPTIONS_VERSION
-from studio.old_captions import Band, clean_in_own_process
+from studio.old_captions import Band, clean_in_own_process, footage_in_own_process
 from studio.schemas import AnalysisResult, JobOptions, JobRecord, ScriptPackage
 from studio.subject import find_subject
 from studio.templates import AUTO, TEMPLATES, Template, choose_template, get_template, variant
@@ -47,7 +49,7 @@ ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
 SCRIPT_VERSION = 5
-RENDER_VERSION = 5
+RENDER_VERSION = 6  # 6: the footage is cut out of its old layout and put in the studio's own frame.
 THUMBNAIL_VERSION = 1
 
 
@@ -66,6 +68,7 @@ class _Run:
         self.old_band: Band | None = None
         self.plan: Plan | None = None
         self.repair_failed = False
+        self.cut: Cut | None = None  # What was kept of a video that had somebody else's layout.
         self.repaint: Future | None = None  # The caption repair that runs while the voice is recorded.
         self.seen: story.Watched | None = None  # Only for the "Story" writer.
         job.timings = {}
@@ -132,7 +135,7 @@ def _run_steps(run: _Run) -> dict:
     job, options = run.job, run.job.options
     work = settings.jobs_dir / job.id
     work.mkdir(parents=True, exist_ok=True)
-    source = _source(run)
+    source = _only_footage(run, _source(run))
     export_root = settings.export_dir / job.id
     export_root.mkdir(parents=True, exist_ok=True)
     languages = options.languages or ["en"]
@@ -168,7 +171,7 @@ def _run_steps(run: _Run) -> dict:
     if options.review_script and not job.approved:
         raise ReviewNeeded()
 
-    if options.replace_old_captions:
+    if options.replace_old_captions and (run.cut is None or run.cut.left):
         # The voices need little of the card. The large models need all of it, so this waited for them.
         helper = ThreadPoolExecutor(1)
         run.repaint = helper.submit(_repaint, run, source, folder)
@@ -209,6 +212,28 @@ def _source(run: _Run) -> Path:
     return Path(job.source_path)
 
 
+def _only_footage(run: _Run, source: Path) -> Path:
+    """Cut somebody else's layout and words away first, so that no later step sees them."""
+    if not run.job.options.replace_old_captions:
+        return source
+    run.step("analysis", 0.03, "Finding the real footage in the video")
+    with run.timed("footage"):
+        try:
+            footage, run.cut = footage_in_own_process(source, settings.cache_dir / "footage" / cache.source_hash(source), run.log)
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            run.log(f"{WARNING} the old layout of the video could not be removed: {exc}")
+            run.repair_failed = True
+            return source
+    cut = run.cut
+    if cut.layout:
+        run.log(f"Removed the old layout. The footage is {cut.width}x{cut.height}")
+    if cut.words:
+        run.log("Cut away the old words on the picture")
+    return footage
+
+
 def _template(run: _Run, analysis: AnalysisResult, work: Path) -> Template:
     """The chosen template, in a version that the latest videos did not use, with the user's own extras."""
     options, plan = run.job.options, run.plan
@@ -233,7 +258,7 @@ def _template(run: _Run, analysis: AnalysisResult, work: Path) -> Template:
     if options.marker != "Auto":
         changes["marker"] = "" if options.marker == "Off" else options.marker.lower()
     if options.headline == "Off":
-        changes["title"] = ""
+        changes["title"], changes["headline"] = "", False
     elif options.headline == "On" and not template.title:
         changes["title"] = "strip"
     return replace(template, **changes)
@@ -451,7 +476,7 @@ def _produce(
 
     skip = {"languages", "voices", "review_script", "brief", "make_thumbnails"}
     template, automatic = run.template, options.template == AUTO
-    key = cache.digest(RENDER_VERSION, repr(template), options.replace_old_captions and CAPTIONS_VERSION,
+    key = cache.digest(RENDER_VERSION, repr(template), options.replace_old_captions and (CAPTIONS_VERSION, FOOTAGE_VERSION),
                        package.model_dump(exclude=set() if template.title == "open" else {"thumbnail_texts"}), voice_id, options.model_dump(exclude=skip))
     done_file = lang_dir / "rendered.json"
     finished = _finished_render(done_file, key)
@@ -529,6 +554,7 @@ def _produce(
             find_subject=lambda video: _subject(run, video, f"{package.hook} ({package.title})"),
             credit=options.credit.strip(),
             watermark=options.watermark.strip(),
+            full_screen=options.layout == "Full",
             log=run.log,
         )
     _thumbnails(run, source, analysis, package, export_dir, rendered)

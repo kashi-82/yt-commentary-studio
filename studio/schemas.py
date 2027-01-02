@@ -198,6 +198,8 @@ class JobOptions(BaseModel):
     script_quality: Literal["Story", "Best", "Fast"] = "Best"
     marker: Literal["Auto", "Off", "Circle", "Arrow"] = "Auto"
     headline: Literal["Auto", "Off", "On"] = "Auto"
+    # Own puts the footage in the studio's frame. Full fills the whole screen with it.
+    layout: Literal["Own", "Full"] = "Own"
     notes: bool = False
     credit: str = Field(default="", max_length=60)
     watermark: str = Field(default="", max_length=30)
