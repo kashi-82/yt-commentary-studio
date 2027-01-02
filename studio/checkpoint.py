@@ -15,9 +15,9 @@ VERSION = 1
 
 
 def job_dir(job_id: str) -> Path:
-    path = settings.jobs_dir / job_id
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    from studio.projects import work_dir
+
+    return work_dir(job_id)
 
 
 def checkpoint_path(job_id: str) -> Path:

@@ -52,6 +52,9 @@ class JobStore:
     ) -> JobRecord:
         job_id = job_id or uuid.uuid4().hex[:12]
         now = time.time()
+        from studio.projects import assign_project
+
+        project = assign_project(job_id, source_name, now, options.export_folder)
         job = JobRecord(
             id=job_id,
             source_name=source_name,
@@ -61,6 +64,7 @@ class JobStore:
             created_at=now,
             updated_at=now,
             logs=["Job queued"],
+            project_dir=str(project),
         )
         with self._lock:
             self._jobs[job_id] = job
@@ -120,7 +124,9 @@ class JobStore:
                 for language in job.options.languages:
                     script_path(job_id, language).unlink(missing_ok=True)
                 # Gives the new script another story shape than the old one.
-                (settings.jobs_dir / job_id / "variety.json").unlink(missing_ok=True)
+                from studio.projects import work_dir
+
+                (work_dir(job_id, job.project_dir) / "variety.json").unlink(missing_ok=True)
                 fields["approved"] = False
             self._enqueue(job_id, "Queued again", tries=0, **fields)
 
@@ -172,6 +178,8 @@ class JobStore:
             self._jobs.pop(job_id)
             (settings.jobs_dir / f"{job_id}.json").unlink(missing_ok=True)
         shutil.rmtree(settings.jobs_dir / job_id, ignore_errors=True)
+        if job.project_dir:
+            shutil.rmtree(Path(job.project_dir) / "work", ignore_errors=True)
         upload = settings.upload_dir / job_id
         if job.source_url or upload.resolve() == Path(job.source_path).resolve().parent:
             shutil.rmtree(upload, ignore_errors=True)
@@ -184,7 +192,7 @@ class JobStore:
 
     def _idle(self, job_id: str) -> JobRecord:
         job = self._need(job_id)
-        if job.status in ACTIVE or self._running == job_id:
+        if job.status in ACTIVE:
             raise JobStateError("Wait for this job to stop first.")
         return job
 
@@ -232,6 +240,7 @@ class JobStore:
                 timings=dict(live.timings),
                 warnings=list(live.warnings),
                 source_name=live.source_name,
+                project_dir=live.project_dir,
                 source_path=live.source_path,
             )
 

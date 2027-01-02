@@ -20,6 +20,8 @@ def test_index_serves_studio_ui() -> None:
     assert 'id="replaceOld"' in response.text
     assert 'id="checkSource"' in response.text
     assert 'id="autoResume"' in response.text
+    assert 'id="exportRoot"' in response.text
+    assert 'id="browseExport"' in response.text
     assert "Remove the old layout and text" in response.text
     assert 'id="stripTemplate"' not in response.text
     assert 'data-gender="male"' in response.text
