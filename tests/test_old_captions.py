@@ -94,7 +94,7 @@ def test_repair_removes_the_words_and_nothing_else(tmp_path: Path, monkeypatch: 
         assert change[:380].mean() < 5, index
     assert not capture.read()[0]
     # The second run reads the saved answer.
-    monkeypatch.setattr(old_captions, "_Finder", None)
+    monkeypatch.setattr(old_captions, "Finder", None)
     assert old_captions.clean_video(source, tmp_path / "cache", lambda _m: None) == (clean, band)
 
 
@@ -156,3 +156,23 @@ def test_auto_template_uses_the_model_and_survives_without_it(monkeypatch: pytes
 
     monkeypatch.setattr(llm, "generate_json", broken)
     assert choose_template(analysis, style="Explainer", log=lambda _m: None).name == "Clean Tutorial"
+
+
+def test_painted_part_gets_the_detail_of_its_surroundings_but_a_plain_wall_stays_plain() -> None:
+    from studio import old_captions
+
+    rng = np.random.default_rng(0)
+    crop = np.zeros((800, 800, 3), np.uint8)
+    crop[:, :400] = np.clip(rng.normal(100, 22, (800, 400, 3)), 0, 255)  # Like grass.
+    crop[:, 400:] = (200, 60, 60)  # A plain wall in another colour.
+    hole = np.zeros((800, 800), np.uint8)
+    hole[330:470, 200:600] = 255
+    patch = old_captions._patch(hole)
+    paint = crop.astype(np.float32)
+    paint[330:470, 200:400] = 100
+    before = paint[patch].copy()
+    after = old_captions._with_texture(before, crop, hole, patch, old_captions._donors(hole[None], 100), 12)
+    whole = paint.copy()
+    whole[patch] = after
+    assert whole[350:450, 230:360].std() > 14
+    assert np.abs(whole[350:450, 500:580] - (200, 60, 60)).max() < 3

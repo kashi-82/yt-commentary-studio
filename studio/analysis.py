@@ -22,7 +22,7 @@ from studio.ffmpeg_tools import (
     which_ffmpeg,
     write_silence,
 )
-from studio.hardware import cuda_available
+from studio.hardware import cuda_available, free_vram_mb
 from studio.schemas import AnalysisResult, SceneCut, TranscriptSegment, WordTiming
 from studio.vram import vram_manager
 
@@ -83,6 +83,18 @@ def analyze_source(
     )
 
 
+CARD_MB = 2300  # Free memory on the card that the speech and sound models need.
+
+
+def _card_is_full(log: LogFn) -> bool:
+    """A game or a browser can fill the card. The same work then takes many times longer than on the processor."""
+    room = free_vram_mb()
+    if room is None or room >= CARD_MB:
+        return False
+    log(f"Another program is using the graphics card ({room} MB free), so this step runs on the processor")
+    return True
+
+
 def _whisper(log: LogFn):
     from faster_whisper import WhisperModel
 
@@ -91,6 +103,8 @@ def _whisper(log: LogFn):
     model_name = settings.whisper_model if device == "cuda" else settings.whisper_fallback_model
 
     def _load():
+        if device == "cuda" and _card_is_full(log):
+            return WhisperModel(model_name, device="cpu", compute_type="int8")
         try:
             return WhisperModel(model_name, device=device, compute_type=compute)
         except Exception:
@@ -128,7 +142,10 @@ def transcribe(wav: Path, *, log: LogFn | None = None) -> tuple[list[TranscriptS
     language = None
     with _whisper(log) as model:
         segments, info = model.transcribe(str(wav), word_timestamps=True, vad_filter=True)
-        language = getattr(info, "language", None)
+        language = _spoken_language(info)
+        if language != getattr(info, "language", None):
+            log(f"This sounds like Hindi or Urdu, not {info.language}")
+            segments, info = model.transcribe(str(wav), language=language, word_timestamps=True, vad_filter=True)
         for segment in segments:
             raise_if_cancelled()
             words = []
@@ -149,6 +166,16 @@ def transcribe(wav: Path, *, log: LogFn | None = None) -> tuple[list[TranscriptS
     if not segments_out:
         return _stub_transcript(wav), language, full_text
     return segments_out, language, full_text
+
+
+def _spoken_language(info) -> str | None:
+    """Hindi and Urdu speech full of English words is often taken for English, and is then written down as nonsense."""
+    language = getattr(info, "language", None)
+    chances = dict(getattr(info, "all_language_probs", None) or [])
+    if language not in {"hi", "ur"} and chances:
+        if getattr(info, "language_probability", 1.0) < 0.8 and chances.get("hi", 0) + chances.get("ur", 0) > 0.15:
+            return "ur"
+    return language
 
 
 def detect_scenes(source: Path, duration: float, keyframe_dir: Path, *, log: LogFn | None = None) -> list[SceneCut]:
@@ -201,6 +228,7 @@ def separate_ambient(source: Path, work_dir: Path, *, log: LogFn | None = None) 
                 "htdemucs",
                 "--two-stems",
                 "vocals",
+                *(["-d", "cpu"] if cuda_available() and _card_is_full(log) else []),
                 "-o",
                 str(out_dir),
                 str(mix),

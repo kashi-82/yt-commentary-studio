@@ -15,11 +15,13 @@ from studio.captions import LOOKS, write_ass
 from studio.config import settings
 from studio.editor import build_visual_timeline, render_format
 from studio.ffmpeg_tools import run_ffmpeg
+from studio.frames import DESIGNS, plan_layout, save_parts
 from studio.hardware import EncoderChoice
 from studio.schemas import EditCue
-from studio.templates import ABOVE_BARS, card_position, get_template, overlay
+from studio.subject import place_subject
+from studio.templates import ABOVE_BARS, get_template, overlay
 
-PREVIEW_VERSION = 4  # Raise it when the drawing here or in the editor changes.
+PREVIEW_VERSION = 6  # Raise it when the drawing here or in the editor changes.
 SCENE_SECONDS = 1.4
 SHAPES = {"shorts": ((1080, 1920), (360, 640)), "long": ((1920, 1080), (640, 360))}
 # Rendering eight samples at once would fight with a running job.
@@ -34,7 +36,7 @@ def template_preview(name: str, *, shape: str) -> Path:
     template = get_template(name)
     look = template.captions_long if shape == "long" else template.captions_shorts
     folder = settings.cache_dir / "templates"
-    dest = folder / f"{digest(PREVIEW_VERSION, repr(template), repr(LOOKS[look]), shape)}.mp4"
+    dest = folder / f"{digest(PREVIEW_VERSION, repr(template), repr(DESIGNS[template.design]), repr(LOOKS[look]), shape)}.mp4"
     if dest.exists():
         return dest
     (width, height), (out_w, out_h) = SHAPES[shape]
@@ -44,7 +46,9 @@ def template_preview(name: str, *, shape: str) -> Path:
         with _slots:
             if dest.exists():
                 return dest
-            footage = _footage(work, out_w, out_h)
+            # Tall samples show the studio's frame, with a picture as most downloads have it after the cut.
+            frame = plan_layout(DESIGNS[template.design], width, height, 1.0) if height > width else None
+            footage = _footage(work, out_w, out_w if frame else out_h)
             words = sample_words(SAMPLES["en"])
             duration = words[-1].end + 0.2
             step = min(SCENE_SECONDS, duration / 3)
@@ -64,22 +68,28 @@ def template_preview(name: str, *, shape: str) -> Path:
             run_ffmpeg(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", f"{duration:.2f}", str(silence)])
             styles, events = overlay(
                 template, title="The hidden detail nobody notices", language="en-US", width=width, height=height,
-                duration=duration, color=template.color,
+                duration=duration, color=template.color, frame=frame,
                 # The bright sun in the first drawn scene.
-                subject=(0.55, 0.30, 0.81, 0.46) if height > width else (0.60, 0.25, 0.76, 0.51),
+                subject=place_subject((0.53, 0.27, 0.79, 0.53), (1, 1), (width, height), pane=frame.pane, band=True) if frame
+                else (0.60, 0.25, 0.76, 0.51),
             )
             cue = EditCue(start=0, end=duration, source_start=0, source_end=1, narration=SAMPLES["en"],
                           emphasis=[words[3].word], word_count=len(words))
             ass = write_ass(
                 work / "captions.ass", words=words, cues=[cue], language="en-US", style=look, width=width, height=height,
                 highlight_color=template.color, extra_styles=styles, extra_events=events,
-                center=0.66 if template.band and height > width
-                else card_position(0.76, width, height) if template.card and height > width
-                else ABOVE_BARS if template.bars and width > height else None,
+                under=frame.under if frame else None,
+                center=frame.captions if frame else ABOVE_BARS if template.bars and width > height else None,
             )
             made = work / "sample.mp4"
+            small = None
+            if frame:
+                # The same plan at the small size. The captions scale by themselves.
+                small = plan_layout(DESIGNS[template.design], out_w, out_h, 1.0)
+                back, second = template.tones
+                small = (small, *save_parts(work, template.design, small, back=back, second=second, accent=template.color, turn=0))
             render_format(visual, silence, ass, made, width=out_w, height=out_h, fps=30, mode="long", encoder=SOFTWARE,
-                          grade=template.grade, card=template.card, band=template.band and height > width)
+                          grade=template.grade, card=template.card, frame=small)
             made.replace(dest)
     finally:
         shutil.rmtree(work, ignore_errors=True)

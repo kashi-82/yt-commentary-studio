@@ -8,7 +8,8 @@ import cv2
 import numpy as np
 
 from studio.ffmpeg_tools import media_duration, video_stream
-from studio.source_frame import detect_region, detect_source, find_overlays, prepare_source_safe
+from studio.footage import choose_cut, only_footage
+from studio.source_frame import detect_region, find_overlays, preview_footage
 
 
 def _footage(width: int, height: int, seed: int = 1) -> np.ndarray:
@@ -75,28 +76,29 @@ def test_full_frame_video_is_left_alone(tmp_path: Path) -> None:
     for index in range(16):
         writer.write(_footage(320, 180, seed=index + 1))
     writer.release()
-    detection = detect_source(source, tmp_path / "preview.jpg")
-    assert detection.fallback
-    cleaned, again = prepare_source_safe(source, tmp_path / "work", lambda _m: None)
+    preview = preview_footage(source, tmp_path / "preview.jpg")
+    assert preview["fallback"]
+    cleaned, cut = only_footage(source, tmp_path / "work", lambda _m: None)
     assert cleaned == source
-    assert again.fallback
-    assert (tmp_path / "work" / "source_detect.jpg").exists()
+    assert not cut.layout
+    assert (tmp_path / "preview.jpg").exists()
 
 
 def test_template_is_cropped_and_preview_is_drawn(tmp_path: Path) -> None:
     source = _templated_video(tmp_path / "repost.avi")
     preview = tmp_path / "detect.jpg"
-    detection = detect_source(source, preview)
+    drawn = preview_footage(source, preview)
     assert preview.exists()
-    assert detection.region is not None
-    assert detection.region.height < 0.8
-    cleaned, result = prepare_source_safe(source, tmp_path / "job", lambda _m: None)
-    assert not result.fallback
+    cut = choose_cut(source)
+    assert cut.layout
+    assert cut.height < 360
+    cleaned, result = only_footage(source, tmp_path / "job", lambda _m: None)
+    assert result.layout
     assert cleaned != source
     stream = video_stream(cleaned)
     assert int(stream["height"]) < 360
     assert abs(media_duration(cleaned) - media_duration(source)) < 0.35
-    assert (tmp_path / "job" / "source_detect.jpg").exists()
+    assert drawn["cut"]["layout"]
 
 
 def test_overlay_boxes_prefer_stable_titles() -> None:
@@ -116,6 +118,6 @@ def test_uncertain_crop_falls_back(tmp_path: Path) -> None:
     for _ in range(4):
         writer.write(np.full((90, 160, 3), 30, np.uint8))
     writer.release()
-    cleaned, detection = prepare_source_safe(source, tmp_path / "job", lambda _m: None)
+    cleaned, cut = only_footage(source, tmp_path / "job", lambda _m: None)
     assert cleaned == source
-    assert detection.fallback
+    assert not cut.layout and not cut.words

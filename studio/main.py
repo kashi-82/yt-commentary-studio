@@ -29,7 +29,7 @@ from studio.hardware import system_report
 from studio.cache import cache_size, clear_cache
 from studio.checkpoint import save_studio_settings, studio_settings
 from studio.jobs import JobStateError, store
-from studio.source_frame import detect_source
+from studio.source_frame import preview_footage
 from studio.link_import import (
     VIDEO_TYPES,
     LinkError,
@@ -469,8 +469,7 @@ async def source_frame_preview(video: UploadFile = File(...)) -> dict:
     try:
         await _receive(video, source)
         preview = folder / "source_detect.jpg"
-        detection = detect_source(source, preview)
-        payload = detection.as_dict()
+        payload = preview_footage(source, preview)
         payload["preview"] = f"/api/source-frame/{folder.name}.jpg"
         return payload
     except HTTPException:

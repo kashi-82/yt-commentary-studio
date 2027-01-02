@@ -27,6 +27,8 @@ def _own_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Mon
     for name in ("cache_dir", "presets_dir"):
         (root / name).mkdir()
         monkeypatch.setattr(settings, name, root / name)
+    # The large models of this PC would make every result depend on them.
+    monkeypatch.setattr(settings, "big_models_dir", root / "big_models")
     monkeypatch.setattr(variety, "_file", lambda: root / "variety.json")
 
 

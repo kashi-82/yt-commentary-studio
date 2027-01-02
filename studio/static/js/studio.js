@@ -217,6 +217,7 @@ async function checkOrUpdate() {
     }
     button.textContent = "Updating…";
     const result = await api("/api/system/update", { method: "POST" });
+    if (result.message) notify(result.message);
     if (result.pip && !result.pip.ok) notify("Some components could not be updated. Check the internet connection and try again later.");
     const before = (await api("/api/ping")).run;
     await api("/api/system/restart", { method: "POST" });
@@ -850,7 +851,7 @@ function renderTiles() {
   const extras = [
     field("vary").checked && "Every video different", field("notes").checked && "Facts on screen", field("watermark").value.trim() && "Channel name",
     field("credit").value.trim() && "Credit", field("music").files.length && "Music", field("draft").checked && "Fast draft",
-    field("stripTemplate").checked && "Source template removed",
+    field("replaceOld").checked && "Old layout removed",
   ].filter(Boolean);
   setTile("tileEditing", extras[0] || "Standard", extras.slice(1).join(", ") || "Sound, color, headline, output");
 }
@@ -874,7 +875,6 @@ function readOptions() {
     caption_style_shorts: state.captions.shorts,
     template: state.template,
     replace_old_captions: document.getElementById("replaceOld").checked,
-    strip_source_template: document.getElementById("stripTemplate").checked,
     remove_vocals: document.getElementById("removeVocals").checked,
     duck_ambient: document.getElementById("duck").checked,
     enable_vision: document.getElementById("vision").checked,
@@ -893,6 +893,7 @@ function readOptions() {
     vary: document.getElementById("vary").checked,
     marker: document.getElementById("marker").value,
     headline: document.getElementById("headline").value,
+    layout: document.getElementById("layout").value,
     notes: document.getElementById("notes").checked,
     credit: document.getElementById("credit").value.trim(),
     watermark: document.getElementById("watermark").value.trim(),
@@ -913,11 +914,11 @@ function applyOptions(options) {
   const checks = {
     removeVocals: "remove_vocals", duck: "duck_ambient", vision: "enable_vision", cinematicColor: "cinematic_color",
     transitionSfx: "transition_sfx", reviewScript: "review_script", draft: "draft", thumbnails: "make_thumbnails",
-    replaceOld: "replace_old_captions", stripTemplate: "strip_source_template", vary: "vary", notes: "notes", voiceNote: "voice_note",
+    replaceOld: "replace_old_captions", vary: "vary", notes: "notes", voiceNote: "voice_note",
   };
   const values = {
     reframe: "reframe", fps: "fps", captionColor: "caption_color", sourceRights: "source_rights", voiceMood: "voice_mood",
-    scriptQuality: "script_quality", marker: "marker", headline: "headline", credit: "credit", watermark: "watermark",
+    scriptQuality: "script_quality", marker: "marker", headline: "headline", layout: "layout", credit: "credit", watermark: "watermark",
   };
   Object.entries(checks).forEach(([id, key]) => { document.getElementById(id).checked = Boolean(options[key]); });
   Object.entries(values).forEach(([id, key]) => { document.getElementById(id).value = options[key] ?? ""; });
