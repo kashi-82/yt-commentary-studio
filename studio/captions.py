@@ -123,11 +123,15 @@ def write_ass(
     karaoke: bool | None = None,
     highlight_color: str = "#FFD700",
     center: float | None = None,
+    under: int | None = None,
     chapters: bool = True,
     extra_styles: Sequence[str] = (),
     extra_events: Sequence[str] = (),
 ) -> Path:
-    """center: height of the captions as a share of the frame, used to cover the place of an old caption."""
+    """center: height of the captions as a share of the frame, used to cover the place of an old caption.
+
+    under: the captions start at this height in pixels and grow downwards, to stand below a picture.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
     look = LOOKS.get(style) or LOOKS["Bold Word-Highlight Karaoke" if height > width or karaoke else "Documentary Clean"]
     base_font = _font_for(language)
@@ -153,6 +157,9 @@ def write_ass(
     if center is not None:
         lowest, highest = (240, 0.8) if vertical else (40, 0.86)
         margin_v = int(min(max(height * (1 - center) - size / 2, lowest), height * highest))
+    align = 2
+    if under is not None:
+        align, margin_v = 8, under
     primary = "&H00FFFFFF"
     highlight = ass_color(highlight_color)
     outline = round((5 if vertical else 4) * look.outline, 1)
@@ -171,7 +178,7 @@ def write_ass(
     def style_line(name: str, colour: str, edge: str, kind: int, width_: float, shadow: float) -> str:
         return (
             f"Style: {name},{font},{size},{colour},{highlight},{edge},{back},{bold},{italic},0,0,100,100,"
-            f"{spacing},0,{kind},{width_},{shadow},2,70,70,{margin_v},1"
+            f"{spacing},0,{kind},{width_},{shadow},{align},70,70,{margin_v},1"
         )
 
     header = f"""[Script Info]
@@ -197,6 +204,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     shown = [w.model_copy(update={"word": w.word.upper()}) for w in words] if look.upper else words
     events = _look_events(shown, look, rtl=rtl, vertical=vertical, highlight=highlight, strong=strong, sticker=None if display else _text_on(highlight_color), native=base_font != "Noto Sans",
                           stack=look.stack and display)
+    if under is not None:
+        events = [event.replace(r"\an2", r"\an8") for event in events]
 
     for cue in cues:
         if cue.chapter and chapters:

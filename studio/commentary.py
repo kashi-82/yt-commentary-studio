@@ -7,14 +7,13 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from studio import llm
+from studio import llama, llm
 from studio.config import settings
 from studio.ffmpeg_tools import JobCancelled
 from studio.schemas import AnalysisResult, EditCue, SceneCut, ScriptBrief, ScriptPackage
 from studio.script_lint import SCRIPT_RANGES, lint_lines, score_hook
 from studio.variety import SHAPES, Plan, likeness, phrases, repeated_phrase
 from studio.voices import iso_of, language_info
-from studio.vram import unload_ollama, vram_manager
 
 LogFn = Callable[[str], None]
 
@@ -47,6 +46,7 @@ def build_commentary(
     speed: float = 1.0,
     plan: Plan | None = None,
     quality: str = "Fast",
+    known: str = "",
     log: LogFn | None = None,
 ) -> ScriptPackage:
     log = log or (lambda _msg: None)
@@ -55,7 +55,7 @@ def build_commentary(
         analysis.scenes = summarize_scenes(list(analysis.scenes), log=log)
 
     log(f"Writing {language} {style} script")
-    package = generate_script(analysis, language=language, style=style, brief=brief, speed=speed, plan=plan, quality=quality, log=log)
+    package = generate_script(analysis, language=language, style=style, brief=brief, speed=speed, plan=plan, quality=quality, known=known, log=log)
     if not package.cues:
         package.cues = build_fallback_cues(analysis, package)
     coverage = script_coverage(package, analysis, speed=speed)
@@ -94,7 +94,7 @@ def summarize_scenes(scenes: list[SceneCut], *, log: LogFn | None = None) -> lis
     model = settings.ollama_vision_model
     picks = pick_vision_scenes(scenes)
     failed = 0
-    with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
+    with llm.loaded(model):
         for count, index in enumerate(picks, start=1):
             scene = scenes[index]
             if scene.summary:
@@ -249,19 +249,23 @@ def generate_script(
     speed: float = 1.0,
     plan: Plan | None = None,
     quality: str = "Fast",
+    known: str = "",
     log: LogFn | None = None,
 ) -> ScriptPackage:
     log = log or (lambda _msg: None)
     if not has_material(analysis):
         # A model with nothing to go on invents a story, which is worse than a plain template.
         log("WARNING: nothing is known about this video (no scene descriptions and no speech); used a basic template script")
-    elif _ollama_ready():
-        for model in dict.fromkeys([llm.writer_model(quality), settings.ollama_script_model]):
+    elif _ollama_ready() or llama.is_local(llm.writer_model(quality)):
+        models = [llm.writer_model(quality), settings.ollama_script_model]
+        if quality == "Story":
+            models.insert(1, llm.writer_model("Best"))
+        for model in dict.fromkeys(models):
             try:
-                with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
+                with llm.loaded(model):
                     return write_story(
                         analysis, language=language, style=style, brief=brief or ScriptBrief(), speed=speed,
-                        plan=plan, model=model, log=log,
+                        plan=plan, model=model, known=known, log=log,
                     )
             except JobCancelled:
                 raise
@@ -564,7 +568,7 @@ def localize_story(
     model = llm.language_model()
     package = master.model_copy(deep=True, update={"language": language})
     log(f"Retelling the script in {label}")
-    with vram_manager.occupy(f"ollama:{model}", lambda: model, unloader=lambda _m: unload_ollama(model)):
+    with llm.loaded(model):
         # Digits survive translation; spelled-out numbers sometimes change.
         english = [_digits(cue.narration) for cue in package.cues]
         texts = list(english)
@@ -726,9 +730,13 @@ def write_story(
     speed: float = 1.0,
     plan: Plan | None = None,
     model: str | None = None,
+    known: str = "",
     log: LogFn,
 ) -> ScriptPackage:
-    """Outline first, then one call per 45-second window, then fix only the weak lines."""
+    """Outline first, then one call per 45-second window, then fix only the weak lines.
+
+    known: what studio.story found out about the video.
+    """
     model = model or settings.ollama_script_model
     rules = _voice_rules(language, style, brief)
     scenes = _scene_windows(analysis)
@@ -771,7 +779,8 @@ LENGTH: {duration:.0f} seconds
 ORIGINAL SPEECH:
 {speech[:6000] or "- none"}
 PICTURE NOTES:
-{overview[:6000] or "- no visual notes"}""",
+{overview[:6000] or "- no visual notes"}
+{"CHECKED FACTS, which are right where anything above differs:" + chr(10) + known if known else ""}""",
         schema,
         temperature=0.6,
         num_predict=1100,
@@ -811,7 +820,7 @@ PICTURE NOTES:
 
     lines = [hook, *[b["text"] for b in beats]]
     material = (
-        f"THE TRUTH: {outline.get('truth')}\nORIGINAL SPEECH:\n{speech[:2000] or '- none'}\n"
+        f"THE TRUTH: {outline.get('truth')}\n{known}\nORIGINAL SPEECH:\n{speech[:2000] or '- none'}\n"
         f"PICTURE NOTES, which may only describe how it looks:\n{overview[:2400] or '- no visual notes'}"
     )
     log("Checking the script against the footage")
@@ -826,7 +835,7 @@ PICTURE NOTES:
         analysis, language=language, style=style, outline=outline, hook=hook, hooks=ranked, beats=beats
     )
     package.shape = shape
-    package.thumbnail_texts = write_thumbnail_texts(package)
+    package.thumbnail_texts = write_thumbnail_texts(package, model)
     return package
 
 
@@ -926,10 +935,10 @@ Use only what the line says. Do not repeat the whole line. Do not choose two lin
         allowed[index].note, last = text, index
 
 
-def write_thumbnail_texts(package: ScriptPackage) -> list[str]:
+def write_thumbnail_texts(package: ScriptPackage, model: str | None = None) -> list[str]:
     """Three short thumbnail lines that make people curious without lying about the video."""
     label = language_info(package.language).get("label", package.language)
-    model = llm.language_model()
+    model = model or llm.language_model()
     data = llm.generate_json(
         model,
         f"""You write the big words on YouTube thumbnails. Write 8 different ones in {label} for this video.
@@ -972,6 +981,8 @@ def pick_thumbnail_texts(options: list[str], package: ScriptPackage) -> list[str
         words = text.split()
         if not 1 < len(words) <= 5 or len(text) > 30 or set(re.findall(r"\d+", text)) - digits:
             continue  # Too long to read small, or a number that the video never mentions.
+        if any(sign in text and sign not in package.script for sign in "$€£"):
+            continue  # The model likes to turn every price into dollars.
         fresh = sum(word.lower().strip(".,:!?") not in title for word in words) / len(words)
         ranked[text] = fresh + 0.4 * any(c.isdigit() for c in text) + 0.2 * text.endswith("?") - 0.03 * max(len(text) - 14, 0)
     return sorted(ranked, key=ranked.get, reverse=True)[:3]
@@ -1140,7 +1151,12 @@ def _repair_lines(lines: list[str], *, rules: str, language: str, brief: ScriptB
 
     def check(items: list[str]) -> dict[int, list[str]]:
         found = lint_lines(items, language, extra_banned=brief.banned_phrases)
+        said: set[tuple[str, ...]] = set()
         for index, line in enumerate(items):
+            twice = repeated_phrase(line, said)
+            if twice:
+                found.setdefault(index, []).append(f'the script already said "{twice}", so say what is new here')
+            said |= phrases(line)
             worn = repeated_phrase(line, used) if used else ""
             if worn:
                 found.setdefault(index, []).append(f'an earlier video already said "{worn}", so say it differently')

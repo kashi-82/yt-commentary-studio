@@ -72,6 +72,18 @@ def cuda_available() -> bool:
         return nvidia_smi() is not None
 
 
+def free_vram_mb() -> int | None:
+    """Free graphics memory right now, or None when it cannot be read."""
+    binary = shutil.which("nvidia-smi")
+    if not binary:
+        return None
+    try:
+        found = _run([binary, "--query-gpu=memory.free", "--format=csv,noheader,nounits"])
+        return int(found.stdout.split()[0])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
 def _encoder_listed(codec: str) -> bool:
     try:
         result = _run([which_ffmpeg(), "-hide_banner", "-encoders"])

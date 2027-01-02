@@ -198,6 +198,61 @@ def find_overlays(frames: list[np.ndarray], region: Region | None) -> list[Box]:
     return merged
 
 
+def write_cut_preview(source: Path, cut, dest: Path) -> Path:
+    """Draw the footage cut that the studio will actually use."""
+    capture = cv2.VideoCapture(str(source))
+    try:
+        total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, max(total // 2, 0))
+        ok, frame = capture.read()
+    finally:
+        capture.release()
+    if not ok or frame is None:
+        raise RuntimeError("the source frame could not be read")
+    picture = frame.copy()
+    height, width = picture.shape[:2]
+    x0, y0 = max(cut.x, 0), max(cut.y, 0)
+    x1, y1 = min(cut.x + cut.width, width), min(cut.y + cut.height, height)
+    color = (80, 200, 90) if cut.layout or cut.words else (40, 180, 230)
+    cv2.rectangle(picture, (x0, y0), (max(x1 - 1, x0), max(y1 - 1, y0)), color, 2)
+    cv2.putText(picture, "footage", (x0 + 6, max(y0 + 18, 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1, cv2.LINE_AA)
+    for band in cut.left:
+        top = int(float(band.get("top", 0)) * height)
+        bottom = int(float(band.get("bottom", 0)) * height)
+        left = int(float(band.get("left", 0)) * width)
+        right = int(float(band.get("right", 1)) * width)
+        cv2.rectangle(picture, (left, top), (right, bottom), (40, 40, 230), 2)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(dest), picture)
+    return dest
+
+
+def preview_footage(source: Path, preview: Path) -> dict:
+    """The same cut the job will use, drawn on one sample frame."""
+    from studio.footage import choose_cut
+
+    cut = choose_cut(source)
+    write_cut_preview(source, cut, preview)
+    note = "The picture already fills the frame."
+    if cut.layout or cut.words:
+        note = f"The footage kept is {cut.width}x{cut.height}."
+        if cut.layout:
+            note = "Another layout was found around the footage. " + note
+        if cut.words:
+            note += " Old words on the picture were cut away."
+    elif cut.left:
+        note = "Old words stay on the picture and will be repaired after the cut."
+    return {
+        "cut": {"x": cut.x, "y": cut.y, "width": cut.width, "height": cut.height, "layout": cut.layout, "words": cut.words},
+        "boxes": cut.left,
+        "confident": True,
+        "fallback": not (cut.layout or cut.words),
+        "note": note,
+        "preview": str(preview),
+    }
+
+
 def write_preview(frame: np.ndarray, detection: Detection, dest: Path) -> Path:
     """Draw the footage box and the text boxes on one sample frame."""
     picture = frame.copy()

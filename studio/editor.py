@@ -25,6 +25,7 @@ from studio.ffmpeg_tools import (
     run_ffmpeg,
     video_stream,
 )
+from studio.frames import DESIGNS, Layout, plan_layout, save_parts
 from studio.hardware import EncoderChoice, detect_encoder
 from studio.mastering import mix_commentary
 from studio.reframe import crop_fraction, shot_centers, write_crop_commands
@@ -77,6 +78,7 @@ def render_language_outputs(
     find_subject: Callable[[Path], Box | None] | None = None,
     credit: str = "",
     watermark: str = "",
+    full_screen: bool = False,
 ) -> dict[str, str]:
     log = log or (lambda _msg: None)
     export_dir.mkdir(parents=True, exist_ok=True)
@@ -168,7 +170,17 @@ def render_language_outputs(
     stream = video_stream(source)
     src_w, src_h = int(stream.get("width") or 1920), int(stream.get("height") or 1080)
 
-    def caption_file(dest: Path, style: str, width: int, height: int, spot: Box | None) -> Path:
+    def own_frame(width: int, height: int) -> Layout | None:
+        """A wide picture already fills a wide video, so only the other shapes get a frame there."""
+        if full_screen or (width > height and src_w / src_h > 1.5):
+            return None
+        return plan_layout(DESIGNS[template.design], width, height, src_w / src_h)
+
+    def parts(frame: Layout) -> tuple[Path, Path, Path]:
+        back, second = template.tones
+        return save_parts(work_dir, template.design, frame, back=back, second=second, accent=template.accent or template.color, turn=template.turn)
+
+    def caption_file(dest: Path, style: str, width: int, height: int, spot: Box | None, frame: Layout | None) -> Path:
         center = old_caption_center
         band = template.band and height > width
         if center is not None:
@@ -188,13 +200,15 @@ def render_language_outputs(
             center = 0.755 if height > width else None
         elif template.bars and width > height:
             center = ABOVE_BARS
+        if frame:
+            center = frame.captions
         styles, events = overlay(
-            template, title=(package.thumbnail_texts or [""])[0] if template.title == "open" else package.title,
+            template, title=package.title if frame else (package.thumbnail_texts or [""])[0] if template.title == "open" else package.title,
             language=package.language, width=width, height=height, duration=vo_duration, color=caption_color,
-            subject=spot, credit=credit, watermark=watermark,
+            subject=spot, credit=credit, watermark=watermark, frame=frame,
         )
         note_styles, note_lines = note_events(
-            cues, language=package.language, width=width, height=height, color=caption_color
+            cues, language=package.language, width=width, height=height, color=caption_color, frame=frame
         )
         return write_ass(
             dest,
@@ -206,7 +220,8 @@ def render_language_outputs(
             height=height,
             highlight_color=caption_color,
             center=center,
-            chapters=not (template.title == "stay" and height > width),
+            under=frame.under if frame else None,
+            chapters=not frame and not (template.title == "stay" and height > width),
             extra_styles=styles + note_styles,
             extra_events=events + note_lines,
         )
@@ -217,10 +232,15 @@ def render_language_outputs(
     if want_long:
         lw = width_long or settings.longform_width
         lh = height_long or settings.longform_height
-        spot = place_subject(
-            subject, (src_w, src_h), (lw, lh), fit=True, pane=card_box(lw, lh) if template.card else None
-        ) if subject else None
-        ass = caption_file(export_dir / "captions.ass", caption_style, lw, lh, spot)
+        frame = own_frame(lw, lh)
+        spot = None
+        if subject and frame:
+            spot = place_subject(subject, (src_w, src_h), (lw, lh), pane=frame.pane, band=True)
+        elif subject:
+            spot = place_subject(
+                subject, (src_w, src_h), (lw, lh), fit=True, pane=card_box(lw, lh) if template.card else None
+            )
+        ass = caption_file(export_dir / "captions.ass", caption_style, lw, lh, spot, frame)
         long_path = export_dir / "long_16x9.mp4"
         log(f"Rendering long-form {lw}x{lh} with {encoder.video_codec}")
         if file_ready(long_path) and abs(media_duration(long_path) - vo_duration) < 0.35:
@@ -240,6 +260,7 @@ def render_language_outputs(
                 card=template.card,
                 # A tall video gets a blurred copy of itself at the sides instead of black bars.
                 fill=src_w / src_h < lw / lh * 0.9,
+                frame=(frame, *parts(frame)) if frame else None,
             )
         outputs["long"] = str(long_path)
         outputs["captions"] = str(ass)
@@ -249,24 +270,25 @@ def render_language_outputs(
         sh = height_short or settings.shorts_height
         name = "captions_shorts.ass" if want_long else "captions.ass"
         crop_script, center = None, 0.5
-        pane = card_box(sw, sh, band=template.band) if template.band or template.card else None
+        frame = own_frame(sw, sh)
+        pane = frame.pane if frame else card_box(sw, sh, band=template.band) if template.band or template.card else None
         # The band shows a wider part of the picture than the whole tall frame would.
-        crop_height = pane[3] if template.band else sh
+        crop_width, crop_height = (pane[2], pane[3]) if frame else (sw, pane[3] if template.band else sh)
         if reframe == "smart":
-            keep = crop_fraction(src_w, src_h, sw / crop_height)
+            keep = crop_fraction(src_w, src_h, crop_width / crop_height)
             if keep < 0.97:
-                log("Choosing the 9:16 framing for each shot")
-                scaled = max(int(round(src_w * crop_height / src_h / 2)) * 2, sw)
+                log("Choosing the framing for each shot")
+                scaled = max(int(round(src_w * crop_height / src_h / 2)) * 2, crop_width)
                 centers = shot_centers(source, shots, keep=keep)
                 center = centers[0]
                 crop_script = write_crop_commands(
-                    work_dir / "reframe.cmd", shots, centers, scaled_width=scaled, width=sw
+                    work_dir / "reframe.cmd", shots, centers, scaled_width=scaled, width=crop_width
                 )
         spot = place_subject(
-            subject, (src_w, src_h), (sw, sh), fit=reframe == "blur" and not template.band, center=center, pane=pane,
-            band=template.band,
+            subject, (src_w, src_h), (sw, sh), fit=reframe == "blur" and not template.band and not frame, center=center,
+            pane=pane, band=template.band or bool(frame),
         ) if subject else None
-        ass_short = caption_file(export_dir / name, caption_style_shorts, sw, sh, spot)
+        ass_short = caption_file(export_dir / name, caption_style_shorts, sw, sh, spot, frame)
         short_path = export_dir / "short_9x16.mp4"
         log(f"Rendering Shorts {sw}x{sh} with {encoder.video_codec}")
         if file_ready(short_path) and abs(media_duration(short_path) - vo_duration) < 0.35:
@@ -287,6 +309,7 @@ def render_language_outputs(
                 band=template.band,
                 reframe=reframe,
                 crop_script=crop_script,
+                frame=(frame, *parts(frame)) if frame else None,
             )
         outputs["shorts"] = str(short_path)
         outputs["captions_shorts"] = str(ass_short)
@@ -735,13 +758,34 @@ def render_format(
     fill: bool = False,
     reframe: str = "center",
     crop_script: Path | None = None,
+    frame: tuple[Layout, Path, Path, Path] | None = None,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     ass_path = escape_filter_path(ass)
     color = f"{grade}," if grade else ""
     # Color filters can leave RGB behind, and captions drawn on that come out grey instead of black and white.
     look = f"{color}fps={fps},setsar=1,format=yuv420p,{captions_at(ass_path)}"
-    if band:
+    if frame:
+        # Only the footage gets the color grade. The frame keeps its own colors. Dark corners and a darker
+        # picture are made for a full screen: in a small window they only hide the footage.
+        color = re.sub(r",?vignette=[^,]*", "", color)
+        color = re.sub(r"brightness=-[\d.]+", "brightness=0.01", color).lstrip(",")
+        layout, back, front, mask = frame
+        x, y, pane_w, pane_h = layout.pane
+        crop = (
+            f"sendcmd=f='{escape_filter_path(crop_script)}',scale=-2:{pane_h}:flags=lanczos,"
+            f"crop@reframe=w={pane_w}:h={pane_h}:x=(iw-ow)/2:y=0"
+            if crop_script else
+            f"scale={pane_w}:{pane_h}:force_original_aspect_ratio=increase:flags=lanczos,crop={pane_w}:{pane_h}:(iw-ow)/2:(ih-oh)*0.4"
+        )
+        drift = f"(iw-ow)/2*(1+sin(t*0.5)):(ih-oh)/2*(1+cos(t*0.37))"
+        vf = (
+            f"{crop},{color}fps={fps},setsar=1,format=yuva420p[pane];[4:v]format=gray[round];[pane][round]alphamerge[card];"
+            f"[2:v]fps={fps},crop={width}:{height}:{drift},format=yuv420p[moving];[moving][3:v]overlay=0:0[behind];"
+            f"[behind][card]overlay={x}:{y}:shortest=1"
+        )
+        look = f"setsar=1,format=yuv420p,{captions_at(ass_path)}"
+    elif band:
         _, band_y, _, band_h = card_box(width, height, band=True)
         crop = (
             f"sendcmd=f='{escape_filter_path(crop_script)}',scale=-2:{band_h},crop@reframe=w={width}:h={band_h}:x=(iw-ow)/2:y=0"
@@ -778,7 +822,9 @@ def render_format(
             f"scale={width}:{height}"
         )
     masks: list[str] = []
-    if band:
+    if frame:
+        masks = ["-loop", "1", "-framerate", str(fps), "-i", str(back), "-i", str(front), "-i", str(mask)]
+    elif band:
         masks = ["-i", str(card_mask(dest.with_name("card_mask.png"), width, height, band=True))]
     elif card:
         x, y, card_w, card_h = card_box(width, height)
@@ -852,6 +898,7 @@ def render_format(
                 fill=fill,
                 reframe=reframe,
                 crop_script=crop_script,
+                frame=frame,
             )
         raise
     return dest

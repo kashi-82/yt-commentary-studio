@@ -33,6 +33,11 @@ class Settings(BaseSettings):
     # Larger and slower, but far better outside English. Used for translation and thumbnail words.
     ollama_language_model: str = "gemma4:12b-it-qat"
 
+    # The large models that watch the video and write the script, see studio/llama.py. They need a fast disk.
+    big_models_dir: Path = Path.home() / ".cache" / "yt-commentary-studio"
+    watch_model: str = "gemma4-26b"
+    story_model: str = "gemma4-26b"
+
     vision_max_side: int = 768
 
     whisper_model: str = "large-v3-turbo"

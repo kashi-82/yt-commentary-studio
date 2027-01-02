@@ -26,7 +26,7 @@ def test_full_pipeline_fallback_export(tmp_path: Path, synthetic_video: Path, mo
             duck_ambient=True,
             enable_vision=False,
             allow_fallback_tts=True,
-            strip_source_template=True,
+            replace_old_captions=True,
         ),
     )
     logs: list[str] = []

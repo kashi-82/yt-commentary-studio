@@ -17,10 +17,11 @@ def test_index_serves_studio_ui() -> None:
     assert 'id="previewAudio"' in response.text
     assert 'id="updateBtn"' in response.text
     assert "Check for updates" in response.text
-    assert 'id="stripTemplate"' in response.text
+    assert 'id="replaceOld"' in response.text
     assert 'id="checkSource"' in response.text
     assert 'id="autoResume"' in response.text
-    assert "Remove the source video's own template" in response.text
+    assert "Remove the old layout and text" in response.text
+    assert 'id="stripTemplate"' not in response.text
     assert 'data-gender="male"' in response.text
     assert 'data-gender="female"' in response.text
     for stage in ("analysis", "commentary", "voice", "render"):

@@ -242,7 +242,8 @@
         </div>
         <label>Script writer
           <select id="scriptQuality">
-            <option value="Best">Best: better facts and wording, about 5 minutes for a Short</option>
+            <option value="Story">Story: watches the whole video first, then tells it as one story</option>
+            <option value="Best" selected>Best: better facts and wording, about 5 minutes for a Short</option>
             <option value="Fast">Fast: a simpler script in about 1 minute</option>
           </select>
         </label>
@@ -282,7 +283,10 @@
         <label>Point at the subject in the opening
           <select id="marker"><option value="Auto">Let the template decide</option><option value="Circle">Red circle</option><option value="Arrow">Red arrow</option><option value="Off">No marker</option></select>
         </label>
-        <label>Headline in the opening
+        <label>Look of the video
+          <select id="layout"><option value="Own">My own frame, background and headline</option><option value="Full">Footage on the full screen</option></select>
+        </label>
+        <label>Headline
           <select id="headline"><option value="Auto">Let the template decide</option><option value="On">Show a headline</option><option value="Off">No headline</option></select>
         </label>
         <label>Channel name on the video
@@ -291,8 +295,7 @@
         </div>
         <div class="switches">
           <label class="switch"><input type="checkbox" id="notes" /><span>Facts on screen<small>Short notes with a size, name or rule while you talk</small></span></label>
-          <label class="switch"><input type="checkbox" id="stripTemplate" checked /><span>Remove the source video's own template<small>Crops away another channel's bars, frame and border text, covers leftover titles and captions, then edits the clean footage into your template</small></span></label>
-          <label class="switch"><input type="checkbox" id="replaceOld" checked /><span>Replace captions already in the video<small>Removes the old ones, rebuilds the picture behind them and puts yours there. Logos and channel names stay</small></span></label>
+          <label class="switch"><input type="checkbox" id="replaceOld" checked /><span>Remove the old layout and text<small>Keeps only the real footage. Old borders, headlines and captions go, and yours take their place. Logos and channel names on the footage stay</small></span></label>
         </div>
         <h3>Sound and color</h3>
         <div class="switches">

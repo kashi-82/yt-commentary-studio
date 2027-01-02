@@ -404,7 +404,7 @@ def test_translation_keeps_numbers_and_uses_the_language_model(monkeypatch):
     assert _digits("a forty-five-degree cut and twenty screws") == "a 45-degree cut and 20 screws"
     assert _numbers("۴۵ ڈگری") == ["45"]
     monkeypatch.setattr(llm, "installed_models", lambda: {"gemma4:12b-it-qat"})
-    monkeypatch.setattr(commentary, "unload_ollama", lambda *_: None)
+    monkeypatch.setattr(llm, "unload_ollama", lambda *_: None)
     used, answers = [], iter([
         {"lines": [{"id": 0, "text": "یہ 40 ڈگری کا کٹ ہے۔"}]},
         {"lines": [{"id": 0, "text": "یہ 45 ڈگری کا کٹ ہے۔"}]},

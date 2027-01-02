@@ -8,12 +8,13 @@ from __future__ import annotations
 import json
 import shutil
 import time
-from contextlib import contextmanager, nullcontext
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
-from studio import cache, checkpoint, llm
+from studio import cache, checkpoint, llm, story
 from studio.align import align_words
 from studio.analysis import analyze_source
 from studio.commentary import (
@@ -28,10 +29,13 @@ from studio.commentary import (
 from studio.config import settings
 from studio.editor import render_language_outputs
 from studio.ffmpeg_tools import JobCancelled, raise_if_cancelled
+from studio.footage import VERSION as FOOTAGE_VERSION
+from studio.footage import Cut
 from studio.link_import import download, site_name
 from studio.mastering import master_voice
-from studio.old_captions import Band, clean_in_own_process
-from studio.source_frame import Detection, prepare_source_safe
+from studio.old_captions import VERSION as CAPTIONS_VERSION
+from studio.old_captions import Band, clean_in_own_process, footage_in_own_process
+from studio.source_frame import write_cut_preview
 from studio.schemas import AnalysisResult, JobOptions, JobRecord, ScriptPackage
 from studio.subject import find_subject
 from studio.templates import AUTO, TEMPLATES, Template, choose_template, get_template, variant
@@ -46,7 +50,7 @@ ProgressFn = Callable[[str, float, str], None]
 WARNING = "WARNING:"
 # Raise these when the writer or the renderer changes, so old results are not reused.
 SCRIPT_VERSION = 5
-RENDER_VERSION = 5
+RENDER_VERSION = 6  # 6: the footage is cut out of its old layout and put in the studio's own frame.
 THUMBNAIL_VERSION = 1
 
 
@@ -63,8 +67,11 @@ class _Run:
         self._amount = job.progress
         self.template: Template = TEMPLATES["Classic"]
         self.old_band: Band | None = None
-        self.source_clean: Detection | None = None
         self.plan: Plan | None = None
+        self.repair_failed = False
+        self.cut: Cut | None = None  # What was kept of a video that had somebody else's layout.
+        self.repaint: Future | None = None  # The caption repair that runs while the voice is recorded.
+        self.seen: story.Watched | None = None  # Only for the "Story" writer.
         job.timings = {}
         job.warnings = []
 
@@ -116,14 +123,22 @@ def _script_key(job_id: str, language: str) -> str:
 
 
 def run_job(job: JobRecord, progress: ProgressFn) -> dict:
-    options = job.options
     run = _Run(job, progress)
+    try:
+        return _run_steps(run)
+    finally:
+        # The next job must find the card free. A cancelled job stops its repair at once.
+        if run.repaint:
+            wait([run.repaint])
+
+
+def _run_steps(run: _Run) -> dict:
+    job, options = run.job, run.job.options
     work = settings.jobs_dir / job.id
     work.mkdir(parents=True, exist_ok=True)
     source = _source(run)
     checkpoint.mark(job.id, "download", path=str(source), name=job.source_name)
-    if options.strip_source_template:
-        source = _strip_template(run, source, work)
+    source = _only_footage(run, source, work)
     export_root = settings.export_dir / job.id
     export_root.mkdir(parents=True, exist_ok=True)
     languages = options.languages or ["en"]
@@ -134,11 +149,16 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
     folder = cache.analysis_dir(source, remove_vocals=options.remove_vocals)
     analysis = _analyze(run, source, folder, options)
     packages: dict[str, ScriptPackage] = {}
-    # One model does both jobs by default, so it stays loaded from the first frame to the last script.
+    _watch(run, source, folder, analysis)
+    # The small model describes the scenes and chooses the template, so it stays loaded in between.
     name = f"ollama:{settings.ollama_vision_model}"
     shared = settings.ollama_vision_model == settings.ollama_script_model
-    with vram_manager.occupy(name, lambda: name) if shared else nullcontext():
-        if options.enable_vision:
+    if run.seen:
+        holder = _writer_loaded(run)
+    else:
+        holder = vram_manager.occupy(name, lambda: name) if shared else nullcontext()
+    with holder:
+        if options.enable_vision and not run.seen:
             _look(run, folder, analysis)
         cache.save_analysis(work, analysis)
         checkpoint.mark(job.id, "analysis", folder=str(folder))
@@ -156,10 +176,11 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
     if options.review_script and not job.approved:
         raise ReviewNeeded()
 
-    # A successful template strip already covered overlay captions on the footage.
-    covered = bool(run.source_clean and not run.source_clean.fallback and run.source_clean.covered)
-    if options.replace_old_captions and not covered:
-        source = _without_old_captions(run, source, folder)
+    if options.replace_old_captions and (run.cut is None or run.cut.left):
+        # The voices need little of the card. The large models need all of it, so this waited for them.
+        helper = ThreadPoolExecutor(1)
+        run.repaint = helper.submit(_repaint, run, source, folder)
+        helper.shutdown(wait=False)
 
     outputs: dict = {"export_root": str(export_root), "languages": {}}
     router = TTSRouter()
@@ -216,26 +237,40 @@ def _reuse_download(job_id: str) -> Path | None:
     return max(ready, key=lambda path: path.stat().st_size) if ready else None
 
 
-def _strip_template(run: _Run, source: Path, work: Path) -> Path:
-    run.step("clean", 0.03, "Looking for another channel's frame, bars and text")
-    with run.timed("source frame"):
+def _only_footage(run: _Run, source: Path, work: Path) -> Path:
+    """Cut somebody else's layout and words away first, so that no later step sees them."""
+    if not run.job.options.replace_old_captions:
+        return source
+    run.step("analysis", 0.03, "Finding the real footage in the video")
+    with run.timed("footage"):
         try:
-            cleaned, run.source_clean = prepare_source_safe(source, work, run.log)
-            checkpoint.mark(
-                run.job.id,
-                "source_frame",
-                path=str(cleaned),
-                fallback=run.source_clean.fallback,
-                preview=run.source_clean.preview,
+            footage, run.cut = footage_in_own_process(
+                source, settings.cache_dir / "footage" / cache.source_hash(source), run.log
             )
-            return cleaned
         except JobCancelled:
             raise
         except Exception as exc:
-            run.log(f"{WARNING} the source template could not be removed: {exc}")
+            run.log(f"{WARNING} the old layout of the video could not be removed: {exc}")
+            run.repair_failed = True
             return source
-        finally:
-            vram_manager.release()
+    cut = run.cut
+    if cut.layout:
+        run.log(f"Removed the old layout. The footage is {cut.width}x{cut.height}")
+    if cut.words:
+        run.log("Cut away the old words on the picture")
+    try:
+        write_cut_preview(source, cut, work / "source_detect.jpg")
+    except Exception as exc:
+        run.log(f"The source-frame preview was skipped: {exc}")
+    checkpoint.mark(
+        run.job.id,
+        "footage",
+        path=str(footage),
+        layout=cut.layout,
+        words=cut.words,
+        preview=str(work / "source_detect.jpg"),
+    )
+    return footage
 
 
 def _template(run: _Run, analysis: AnalysisResult, work: Path) -> Template:
@@ -249,7 +284,8 @@ def _template(run: _Run, analysis: AnalysisResult, work: Path) -> Template:
             # A retry keeps the first choice.
             template = TEMPLATES[note.read_text(encoding="utf-8")]
         except (OSError, KeyError):
-            template = choose_template(analysis, style=options.style, log=run.log, avoid=plan.templates if plan else ())
+            template = choose_template(analysis, style=options.style, log=run.log, avoid=plan.templates if plan else (),
+                                       model=settings.story_model if run.seen else "")
             cache.write_atomic(note, template.name)
     if plan:
         if plan.template != template.name:
@@ -261,7 +297,7 @@ def _template(run: _Run, analysis: AnalysisResult, work: Path) -> Template:
     if options.marker != "Auto":
         changes["marker"] = "" if options.marker == "Off" else options.marker.lower()
     if options.headline == "Off":
-        changes["title"] = ""
+        changes["title"], changes["headline"] = "", False
     elif options.headline == "On" and not template.title:
         changes["title"] = "strip"
     return replace(template, **changes)
@@ -276,19 +312,25 @@ def _remember(run: _Run, package: ScriptPackage) -> None:
         )
 
 
-def _without_old_captions(run: _Run, source: Path, folder: Path) -> Path:
-    run.step("clean", 0.48, "Looking for captions that are already in the video")
+def _repaint(run: _Run, source: Path, folder: Path) -> tuple[Path, Band | None]:
     with run.timed("old captions"):
-        try:
-            clean, run.old_band = clean_in_own_process(source, folder, run.log)
-            return clean
-        except JobCancelled:
-            raise
-        except Exception as exc:
-            run.log(f"{WARNING} the old captions in the video could not be removed: {exc}")
-            return source
-        finally:
-            vram_manager.release()
+        return clean_in_own_process(source, folder, run.log)
+
+
+def _without_old_captions(run: _Run, source: Path) -> Path:
+    if not run.repaint:
+        return source
+    if not run.repaint.done():
+        run.log("Waiting for the picture behind the old captions")
+    try:
+        clean, run.old_band = run.repaint.result()
+        return clean
+    except JobCancelled:
+        raise
+    except Exception as exc:
+        run.log(f"{WARNING} the old captions in the video could not be removed: {exc}")
+        run.repair_failed = True
+        return source
 
 
 def _analyze(run: _Run, source: Path, folder: Path, options: JobOptions) -> AnalysisResult:
@@ -305,6 +347,44 @@ def _analyze(run: _Run, source: Path, folder: Path, options: JobOptions) -> Anal
                 cache.save_analysis(folder, analysis)
         vram_manager.release()
     return analysis
+
+
+def _watch(run: _Run, source: Path, folder: Path, analysis: AnalysisResult) -> None:
+    """For the "Story" writer: watch the whole video. Without its models the "Best" writer takes over."""
+    options = run.job.options
+    if options.script_quality != "Story" or not options.enable_vision:
+        return
+    if not llm.story_ready():
+        run.log(f"{WARNING} the models of the Story writer are not on this PC, so the Best writer was used. "
+                "Run: python scripts/download_models.py --story")
+        return
+    run.step("analysis", 0.16, "Watching the whole video")
+    with run.timed("vision"):
+        try:
+            seen = story.watch(source, analysis, folder, run.log)
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            run.log(f"{WARNING} the video could not be watched as a whole ({exc}), so the Best writer was used")
+            return
+        finally:
+            vram_manager.release()
+    story.describe_scenes(analysis, seen)
+    run.seen = seen
+
+
+@contextmanager
+def _writer_loaded(run: _Run):
+    """The large writer needs a while to load, so it stays from the template choice to the last language."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(llm.loaded(settings.story_model))
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            # Every step tries for itself and has its own way out.
+            run.log(f"{WARNING} the Story writer could not start: {exc}")
+        yield
 
 
 def _look(run: _Run, folder: Path, analysis: AnalysisResult) -> None:
@@ -335,6 +415,7 @@ def _script(
         settings.ollama_script_model,
         llm.language_model(),
         options.script_quality,
+        *([run.seen.model_dump()] if run.seen else []),
         # Left out at normal speed, so scripts written before this option are still reused.
         *([] if options.voice_speed == 1.0 else [options.voice_speed]),
         run.plan and [run.plan.shapes, run.plan.hooks],
@@ -372,6 +453,16 @@ def _script(
 
 
 def _write(run: _Run, analysis: AnalysisResult, language: str, options: JobOptions) -> ScriptPackage:
+    if run.seen and story.fits_one_piece(analysis):
+        try:
+            return story.write(
+                analysis, run.seen, language=language, style=options.style, brief=options.brief,
+                speed=options.voice_speed, plan=run.plan, log=run.log,
+            )
+        except JobCancelled:
+            raise
+        except Exception as exc:
+            run.log(f"The story could not be written in one piece ({exc}), so it is written in parts")
     return build_commentary(
         analysis,
         language=language,
@@ -381,6 +472,7 @@ def _write(run: _Run, analysis: AnalysisResult, language: str, options: JobOptio
         speed=options.voice_speed,
         plan=run.plan,
         quality=options.script_quality,
+        known=story.facts(run.seen) if run.seen else "",
         log=run.log,
     )
 
@@ -423,20 +515,20 @@ def _produce(
 
     skip = {"languages", "voices", "review_script", "brief", "make_thumbnails"}
     template, automatic = run.template, options.template == AUTO
-    band = run.old_band
-    key = cache.digest(RENDER_VERSION, repr(template), band and band.middle,
+    key = cache.digest(RENDER_VERSION, repr(template), options.replace_old_captions and (CAPTIONS_VERSION, FOOTAGE_VERSION),
                        package.model_dump(exclude=set() if template.title == "open" else {"thumbnail_texts"}), voice_id, options.model_dump(exclude=skip))
     done_file = lang_dir / "rendered.json"
     finished = _finished_render(done_file, key)
     if finished:
         run.log(f"The {language} video is already rendered")
+        source = _without_old_captions(run, source)
         _thumbnails(run, source, analysis, package, export_dir, finished)
         cache.write_atomic(done_file, json.dumps({"key": key, "outputs": finished}, ensure_ascii=False))
         return finished
 
     if iso_of(language) != "en":
         run.log(f"{WARNING} read the {language} script before publishing; local models can still make mistakes outside English")
-        if llm.language_model() != settings.ollama_language_model:
+        if llm.language_model() == settings.ollama_script_model:
             run.log(f"{WARNING} the strong language model is missing, so the {language} script is weak. Run: ollama pull {settings.ollama_language_model}")
     run.step("voice", base, f"Stage 3 — recording {language} voice")
     raw_wav = lang_dir / "voice_raw.wav"
@@ -475,6 +567,8 @@ def _produce(
         lang_dir / "words.json", json.dumps([w.model_dump() for w in words], indent=2, ensure_ascii=False)
     )
 
+    source = _without_old_captions(run, source)
+    band = run.old_band
     run.step("render", base + share * 0.45, f"Stage 4 — rendering {language} video")
     music = Path(options.background_music) if options.background_music else None
     if music and not music.exists():
@@ -508,6 +602,7 @@ def _produce(
             find_subject=lambda video: _subject(run, video, f"{package.hook} ({package.title})"),
             credit=options.credit.strip(),
             watermark=options.watermark.strip(),
+            full_screen=options.layout == "Full",
             log=run.log,
         )
     _thumbnails(run, source, analysis, package, export_dir, rendered)
@@ -528,7 +623,7 @@ def _produce(
         voice=synth.voice,
         duration=duration,
     )
-    cache.write_atomic(done_file, json.dumps({"key": key, "outputs": rendered}, ensure_ascii=False))
+    cache.write_atomic(done_file, json.dumps({"key": "" if run.repair_failed else key, "outputs": rendered}, ensure_ascii=False))
     checkpoint.mark(run.job.id, f"render:{language}", outputs=rendered)
     return rendered
 

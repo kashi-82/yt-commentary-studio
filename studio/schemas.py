@@ -175,9 +175,8 @@ class JobOptions(BaseModel):
     caption_style: CaptionStyle = "Documentary Clean"
     caption_style_shorts: CaptionStyle = "Bold Word-Highlight Karaoke"
     template: EditTemplate = "Classic"
+    # One switch: cut away another editor's layout and old words, then repair anything left on the picture.
     replace_old_captions: bool = True
-    # Crop away a source video's own frame, bars and overlay text, then edit into our template.
-    strip_source_template: bool = True
     remove_vocals: bool = True
     duck_ambient: bool = True
     background_music: str | None = None
@@ -197,9 +196,11 @@ class JobOptions(BaseModel):
     # A new angle, script shape and look for every video, chosen against the ones made before.
     vary: bool = True
     # Best uses the larger language model. It is slower, and its facts and wording are clearly better.
-    script_quality: Literal["Best", "Fast"] = "Best"
+    script_quality: Literal["Story", "Best", "Fast"] = "Best"
     marker: Literal["Auto", "Off", "Circle", "Arrow"] = "Auto"
     headline: Literal["Auto", "Off", "On"] = "Auto"
+    # Own puts the footage in the studio's frame. Full fills the whole screen with it.
+    layout: Literal["Own", "Full"] = "Own"
     notes: bool = False
     credit: str = Field(default="", max_length=60)
     watermark: str = Field(default="", max_length=30)
