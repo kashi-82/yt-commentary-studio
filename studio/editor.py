@@ -12,7 +12,9 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
+from studio.cache import digest, write_atomic
 from studio.captions import write_ass
+from studio.checkpoint import file_ready
 from studio.config import settings
 from studio.ffmpeg_tools import (
     JobCancelled,
@@ -107,17 +109,30 @@ def render_language_outputs(
         mixed = sfx_mix
 
     visual = work_dir / "visual_timeline.mp4"
-    log("Building commentary-synced visual timeline")
-    build_visual_timeline(
-        source,
-        shots,
-        visual,
-        duration=vo_duration,
-        fps=fps,
-        source_duration=source_duration,
-        log=log,
-        template=template,
+    visual_key = digest(
+        fps,
+        round(vo_duration, 3),
+        str(source),
+        template.name,
+        [(shot.source_start, shot.source_end, shot.start, shot.end) for shot in shots],
     )
+    key_file = work_dir / "visual_timeline.key"
+    same_visual = key_file.exists() and key_file.read_text(encoding="utf-8") == visual_key
+    if same_visual and file_ready(visual) and abs(media_duration(visual) - vo_duration) < 0.25:
+        log("Reused the finished visual timeline")
+    else:
+        log("Building commentary-synced visual timeline")
+        build_visual_timeline(
+            source,
+            shots,
+            visual,
+            duration=vo_duration,
+            fps=fps,
+            source_duration=source_duration,
+            log=log,
+            template=template,
+        )
+        write_atomic(key_file, visual_key)
 
     frozen = find_freezes(visual)
     if frozen:
@@ -208,21 +223,24 @@ def render_language_outputs(
         ass = caption_file(export_dir / "captions.ass", caption_style, lw, lh, spot)
         long_path = export_dir / "long_16x9.mp4"
         log(f"Rendering long-form {lw}x{lh} with {encoder.video_codec}")
-        render_format(
-            visual,
-            mixed,
-            ass,
-            long_path,
-            width=lw,
-            height=lh,
-            fps=fps,
-            mode="long",
-            encoder=encoder,
-            grade=grade,
-            card=template.card,
-            # A tall video gets a blurred copy of itself at the sides instead of black bars.
-            fill=src_w / src_h < lw / lh * 0.9,
-        )
+        if file_ready(long_path) and abs(media_duration(long_path) - vo_duration) < 0.35:
+            log("Reused the finished long-form render")
+        else:
+            render_format(
+                visual,
+                mixed,
+                ass,
+                long_path,
+                width=lw,
+                height=lh,
+                fps=fps,
+                mode="long",
+                encoder=encoder,
+                grade=grade,
+                card=template.card,
+                # A tall video gets a blurred copy of itself at the sides instead of black bars.
+                fill=src_w / src_h < lw / lh * 0.9,
+            )
         outputs["long"] = str(long_path)
         outputs["captions"] = str(ass)
 
@@ -251,22 +269,25 @@ def render_language_outputs(
         ass_short = caption_file(export_dir / name, caption_style_shorts, sw, sh, spot)
         short_path = export_dir / "short_9x16.mp4"
         log(f"Rendering Shorts {sw}x{sh} with {encoder.video_codec}")
-        render_format(
-            visual,
-            mixed,
-            ass_short,
-            short_path,
-            width=sw,
-            height=sh,
-            fps=fps,
-            mode="shorts",
-            encoder=encoder,
-            grade=grade,
-            card=template.card,
-            band=template.band,
-            reframe=reframe,
-            crop_script=crop_script,
-        )
+        if file_ready(short_path) and abs(media_duration(short_path) - vo_duration) < 0.35:
+            log("Reused the finished Shorts render")
+        else:
+            render_format(
+                visual,
+                mixed,
+                ass_short,
+                short_path,
+                width=sw,
+                height=sh,
+                fps=fps,
+                mode="shorts",
+                encoder=encoder,
+                grade=grade,
+                card=template.card,
+                band=template.band,
+                reframe=reframe,
+                crop_script=crop_script,
+            )
         outputs["shorts"] = str(short_path)
         outputs["captions_shorts"] = str(ass_short)
 
@@ -523,9 +544,26 @@ def build_visual_timeline(
 ) -> Path:
     log = log or (lambda _msg: None)
     clip_dir = dest.parent / "clips"
-    if clip_dir.exists():
+    plan_key = digest(
+        fps,
+        round(duration, 3),
+        str(source),
+        [(shot.source_start, shot.source_end, shot.start, shot.end, shot.zoom, shot.pan, shot.punch_in) for shot in shots],
+        template.name,
+        template.energy,
+        template.transition,
+    )
+    plan_file = clip_dir / "plan.json"
+    keep_clips = False
+    if clip_dir.exists() and plan_file.exists():
+        try:
+            keep_clips = json.loads(plan_file.read_text(encoding="utf-8")).get("key") == plan_key
+        except (OSError, ValueError):
+            keep_clips = False
+    if clip_dir.exists() and not keep_clips:
         shutil.rmtree(clip_dir)
     clip_dir.mkdir(parents=True, exist_ok=True)
+    write_atomic(plan_file, json.dumps({"key": plan_key}))
     stream = video_stream(source)
     src_w = int(stream.get("width") or 1280)
     src_h = int(stream.get("height") or 720)
@@ -541,17 +579,22 @@ def build_visual_timeline(
         # The next shot blends over these extra frames, so the cuts stay on time.
         frames = lengths[index] + (joins[index + 1][1] if index + 1 < len(shots) else 0)
         clip = clip_dir / f"clip_{index:03d}.mp4"
+        wanted = frames / fps
+        if file_ready(clip) and abs(media_duration(clip) - wanted) < 0.2:
+            return clip
+        part = clip.with_name(clip.stem + ".part.mp4")
         _render_live_clip(
             source,
-            clip,
+            part,
             shot=shot,
-            target_duration=frames / fps,
+            target_duration=wanted,
             src_w=src_w,
             src_h=src_h,
             fps=fps,
             source_duration=source_duration,
             energy=template.energy,
         )
+        part.replace(clip)
         return clip
 
     with ThreadPoolExecutor(max_workers=CLIP_WORKERS) as pool:
@@ -560,10 +603,12 @@ def build_visual_timeline(
             pool.map(lambda index: _join_shot(clip_paths, lengths, joins, index, fps=fps), range(len(shots)))
         )
 
+    built = dest.with_name(dest.stem + ".part.mp4")
     if len(clip_paths) == 1:
-        shutil.copy2(clip_paths[0], dest)
+        shutil.copy2(clip_paths[0], built)
     else:
-        _concat_clips(clip_paths, dest)
+        _concat_clips(clip_paths, built)
+    built.replace(dest)
     actual = media_duration(dest)
     if actual + 0.12 < duration:
         # Fill any shortfall with more live source footage, never a cloned still.
@@ -768,14 +813,18 @@ def render_format(
         "-shortest",
         "-movflags",
         "+faststart",
-        str(dest),
+        str(dest.with_name(dest.stem + ".part.mp4")),
     ]
+    part = dest.with_name(dest.stem + ".part.mp4")
     try:
         run_ffmpeg(args)
+        part.replace(dest)
         dest.with_name("card_mask.png").unlink(missing_ok=True)
     except JobCancelled:
+        part.unlink(missing_ok=True)
         raise
     except Exception:
+        part.unlink(missing_ok=True)
         if encoder.hardware:
             from studio.hardware import EncoderChoice as EC
 

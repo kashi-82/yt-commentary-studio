@@ -55,6 +55,13 @@ def write_atomic(path: Path, text: str) -> None:
     temp.replace(path)
 
 
+def replace_atomic(temp: Path, dest: Path) -> Path:
+    """Treat a file as finished only after the complete write has been renamed into place."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    temp.replace(dest)
+    return dest
+
+
 def save_analysis(folder: Path, result: AnalysisResult) -> None:
     write_atomic(folder / "analysis.json", result.model_dump_json(indent=2))
 

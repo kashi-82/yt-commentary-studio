@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import sys
 import threading
 import time
 import traceback
@@ -10,14 +11,16 @@ import uuid
 from pathlib import Path
 
 from studio.cache import write_atomic
+from studio.checkpoint import studio_settings
 from studio.config import settings
 from studio.commentary import retime_package
-from studio.ffmpeg_tools import JobCancelled, clear_cancel, request_cancel
+from studio.ffmpeg_tools import JobCancelled, clear_cancel, pause_requested, request_cancel, request_pause
 from studio.link_import import SiteBusy
 from studio.pipeline import ReviewNeeded, load_script, run_job, save_script, script_path
 from studio.schemas import JobOptions, JobRecord, ScriptEdit, ScriptPackage
 
 ACTIVE = {"queued", "running"}
+RESUMABLE = {"failed", "cancelled", "interrupted", "paused"}
 # Minutes to wait each time a site limits this connection. Longer every time, then the studio stops asking.
 RETRY_GAPS = (10, 30, 60, 120, 240)
 
@@ -36,6 +39,7 @@ class JobStore:
         self._stop = threading.Event()
         self._load_existing()
         self._worker.start()
+        self._auto_resume()
 
     def create(
         self,
@@ -87,6 +91,23 @@ class JobStore:
                 self._update(job_id, status="cancelled", stage="cancelled", message="Cancelled", log="Cancelled")
             else:
                 raise JobStateError("This job is not running.")
+
+    def pause(self, job_id: str) -> None:
+        """Stop the job and keep every finished step, so Resume can continue later."""
+        with self._lock:
+            job = self._need(job_id)
+            if job_id in self._queue:
+                self._queue.remove(job_id)
+                self._update(job_id, status="paused", stage="paused", message="Paused", log="Paused")
+            elif self._running == job_id:
+                request_pause()
+                self._update(job_id, message="Pausing", log="Pausing")
+            else:
+                raise JobStateError("This job is not running.")
+
+    def resume(self, job_id: str) -> None:
+        """Continue a paused, interrupted, cancelled or failed job from its last finished step."""
+        self.retry(job_id)
 
     def retry(self, job_id: str, *, new_script: bool = False) -> None:
         """Queue the job again. Finished steps are reused unless a new script is requested."""
@@ -242,7 +263,10 @@ class JobStore:
                 warnings=live.warnings,
             )
         except JobCancelled:
-            self._update(job_id, status="cancelled", stage="cancelled", message="Cancelled", log="Cancelled")
+            if pause_requested():
+                self._update(job_id, status="paused", stage="paused", message="Paused. Resume continues from the last finished step.", log="Paused")
+            else:
+                self._update(job_id, status="cancelled", stage="cancelled", message="Cancelled", log="Cancelled")
         except SiteBusy as exc:
             tries = live.tries
             if tries >= len(RETRY_GAPS):
@@ -287,10 +311,23 @@ class JobStore:
             except Exception:
                 continue
             if job.status in ACTIVE:
-                job.status = "failed"
-                job.error = "Studio restarted before this job finished"
-                job.message = job.error
+                job.status = "interrupted"
+                job.error = None
+                job.message = "Stopped when the studio closed. Resume continues from the last finished step."
+                job.logs.append(job.message)
             self._jobs[job.id] = job
+            if job.status == "interrupted":
+                self._persist(job)
+
+    def _auto_resume(self) -> None:
+        if "pytest" in sys.modules or not studio_settings().get("auto_resume", True):
+            return
+        with self._lock:
+            waiting = [job.id for job in sorted(self._jobs.values(), key=lambda item: item.created_at) if job.status == "interrupted"]
+            for job_id in waiting:
+                job = self._jobs[job_id]
+                if job.source_url or (job.source_path and Path(job.source_path).exists()):
+                    self._enqueue(job_id, "Resumed after the studio started again")
 
 
 store = JobStore()

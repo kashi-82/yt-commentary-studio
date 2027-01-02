@@ -17,6 +17,7 @@ import numpy as np
 import soundfile as sf
 
 from studio.align import merge_timings
+from studio.cache import write_atomic
 from studio.config import settings
 from studio.ffmpeg_tools import raise_if_cancelled
 from studio.schemas import EditCue, WordTiming
@@ -56,6 +57,7 @@ def record_lines(
             raise_if_cancelled()
             audio, line_words, used, hit = _line(router, cue.narration, language, voice_id, allow_fallback, speed)
             reused += hit
+            _note_line(dest, index, len(cues), hit)
             if index and (used[0] == "fallback") != any(name == "fallback" for name, _ in engines):
                 raise RuntimeError(
                     f"The {engine.name} voice stopped answering at line {index + 1}. "
@@ -82,7 +84,9 @@ def record_lines(
         log("WARNING: no real voice engine was available, so the narration is a placeholder tone")
     dest.parent.mkdir(parents=True, exist_ok=True)
     audio = np.concatenate(chunks) if chunks else np.zeros(RATE // 5, dtype=np.float32)
-    sf.write(str(dest), audio, RATE)
+    temp = dest.with_name(dest.stem + ".part.wav")
+    sf.write(str(temp), audio, RATE)
+    temp.replace(dest)
     name, spoken_voice = next(iter(engines)) if len(engines) == 1 else (engine.name, voice)
     return SynthesisResult(
         wav_path=dest,
@@ -91,6 +95,15 @@ def record_lines(
         engine=name,
         voice=spoken_voice,
         sample_rate=RATE,
+    )
+
+
+def _note_line(dest: Path, index: int, total: int, reused: bool) -> None:
+    """Remember how far a long voiceover got, so a restart can say what was kept."""
+    note = dest.with_name("voice_progress.json")
+    write_atomic(
+        note,
+        json.dumps({"done": index + 1, "total": total, "reused": reused, "updated": time.time()}),
     )
 
 
@@ -114,16 +127,18 @@ def _line(
     audio, words = _trim(audio.mean(axis=1), rate, _script_words(text, result))
     if rate != RATE:
         raise RuntimeError(f"Unexpected voice sample rate {rate}")
-    sf.write(str(wav), audio, RATE)
+    temp_wav = wav.with_name(wav.stem + ".part.wav")
+    sf.write(str(temp_wav), audio, RATE)
+    temp_wav.replace(wav)
     requested = voice_id.split(":", 1)[0]
     if result.engine == requested:
         # Never cache a backup voice under the requested voice's key.
-        meta.write_text(
+        write_atomic(
+            meta,
             json.dumps(
                 {"engine": result.engine, "voice": result.voice, "words": [w.model_dump() for w in words]},
                 ensure_ascii=False,
             ),
-            encoding="utf-8",
         )
     return audio, words, (result.engine, result.voice), False
 

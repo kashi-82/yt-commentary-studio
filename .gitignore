@@ -18,6 +18,7 @@ data/window/
 data/presets/
 data/edge_voices.cache.json
 data/link_settings.json
+data/studio_settings.json
 data/ytdlp_check.json
 data/models/*
 !data/models/.gitkeep

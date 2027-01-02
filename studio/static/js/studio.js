@@ -34,7 +34,7 @@ const STYLES = [
 ];
 
 const SWATCHES = [["#ffd700", "Yellow"], ["#c8f04b", "Lime"], ["#4be0ff", "Cyan"], ["#ff6a45", "Orange"], ["#ff5fa2", "Pink"], ["#ffffff", "White"]];
-const STATUS = { queued: "Waiting", running: "Working", review: "Script ready for review", completed: "Finished", waiting: "Will try again", failed: "Failed", cancelled: "Cancelled" };
+const STATUS = { queued: "Waiting", running: "Working", review: "Script ready for review", completed: "Finished", waiting: "Will try again", failed: "Failed", cancelled: "Cancelled", interrupted: "Interrupted", paused: "Paused" };
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 let toastTimer = 0;
 
@@ -101,6 +101,8 @@ async function boot() {
   bindCatalogTools();
   bindUpdateButton();
   bindCookieSetting();
+  bindResumeSetting();
+  bindSourceCheck();
   bindPresets();
   await loadPresets();
   await restoreJobs();
@@ -110,8 +112,12 @@ async function restoreJobs() {
   const data = await fetch("/api/jobs").then((r) => r.json());
   const jobs = data.jobs || [];
   renderHistory(jobs);
+  const interrupted = jobs.filter((job) => job.status === "interrupted" || job.status === "paused");
+  if (interrupted.length) {
+    notify(`${interrupted.length} job${interrupted.length === 1 ? "" : "s"} stopped before finishing. Open ${interrupted.length === 1 ? "it" : "one"} and press Resume.`);
+  }
   if (!jobs.length) return;
-  const latest = jobs[0];
+  const latest = interrupted[0] || jobs[0];
   state.jobStartedAt = (latest.created_at || Date.now() / 1000) * 1000;
   document.getElementById("jobEmpty").hidden = true;
   document.getElementById("jobLive").hidden = false;
@@ -488,6 +494,8 @@ function showFiles(files) {
   }));
   list.hidden = !files.length;
   document.getElementById("dropTitle").textContent = files.length ? "Choose different videos" : "Drop your videos here, or click to choose";
+  document.getElementById("sourceCheck").hidden = !files.length;
+  document.getElementById("sourceCheckImage").hidden = true;
   renderSummary();
 }
 
@@ -507,6 +515,43 @@ function setSourceMode(mode) {
   document.getElementById("fileList").hidden = mode !== "file" || !files.length;
   if (mode === "link") document.getElementById("links").focus();
   renderSummary();
+}
+
+function bindResumeSetting() {
+  const box = document.getElementById("autoResume");
+  if (!box) return;
+  api("/api/system/resume-settings").then((data) => {
+    box.checked = data.auto_resume !== false;
+  }).catch(() => {});
+  box.addEventListener("change", () => act(async () => {
+    await api("/api/system/resume-settings", { method: "PUT", json: { auto_resume: box.checked } });
+  }));
+}
+
+function bindSourceCheck() {
+  const button = document.getElementById("checkSource");
+  if (!button) return;
+  button.addEventListener("click", () => act(async () => {
+    const file = document.getElementById("video").files[0];
+    if (!file) {
+      notify("Choose a video first.");
+      return;
+    }
+    button.disabled = true;
+    button.textContent = "Checking…";
+    try {
+      const body = new FormData();
+      body.append("video", file);
+      const result = await api("/api/source-frame", { method: "POST", body });
+      const image = document.getElementById("sourceCheckImage");
+      image.src = `${result.preview}?v=${Date.now()}`;
+      image.hidden = false;
+      document.getElementById("sourceCheckNote").textContent = result.note || "Green is the footage. Red boxes are overlay text.";
+    } finally {
+      button.disabled = false;
+      button.textContent = "Check source frame";
+    }
+  }));
 }
 
 function bindCookieSetting() {
@@ -805,6 +850,7 @@ function renderTiles() {
   const extras = [
     field("vary").checked && "Every video different", field("notes").checked && "Facts on screen", field("watermark").value.trim() && "Channel name",
     field("credit").value.trim() && "Credit", field("music").files.length && "Music", field("draft").checked && "Fast draft",
+    field("stripTemplate").checked && "Source template removed",
   ].filter(Boolean);
   setTile("tileEditing", extras[0] || "Standard", extras.slice(1).join(", ") || "Sound, color, headline, output");
 }
@@ -828,6 +874,7 @@ function readOptions() {
     caption_style_shorts: state.captions.shorts,
     template: state.template,
     replace_old_captions: document.getElementById("replaceOld").checked,
+    strip_source_template: document.getElementById("stripTemplate").checked,
     remove_vocals: document.getElementById("removeVocals").checked,
     duck_ambient: document.getElementById("duck").checked,
     enable_vision: document.getElementById("vision").checked,
@@ -866,7 +913,7 @@ function applyOptions(options) {
   const checks = {
     removeVocals: "remove_vocals", duck: "duck_ambient", vision: "enable_vision", cinematicColor: "cinematic_color",
     transitionSfx: "transition_sfx", reviewScript: "review_script", draft: "draft", thumbnails: "make_thumbnails",
-    replaceOld: "replace_old_captions", vary: "vary", notes: "notes", voiceNote: "voice_note",
+    replaceOld: "replace_old_captions", stripTemplate: "strip_source_template", vary: "vary", notes: "notes", voiceNote: "voice_note",
   };
   const values = {
     reframe: "reframe", fps: "fps", captionColor: "caption_color", sourceRights: "source_rights", voiceMood: "voice_mood",
@@ -996,20 +1043,20 @@ function renderActions(job) {
   const root = document.getElementById("jobActions");
   const active = ACTIVE.includes(job.status);
   const actions = [];
-  if (active) actions.push(["cancel", "Cancel"]);
+  if (active) actions.push(["pause", "Pause"], ["cancel", "Cancel"]);
   if (job.status === "review") actions.push(["edit", "Review script"], ["approve", "Approve and record"]);
   if (job.status === "waiting") actions.push(["file", "Use a file from this PC"], ["retry", "Try now"]);
   if (job.status === "failed" && job.source_url && !job.source_path) actions.push(["file", "Use a file from this PC"]);
-  if (["failed", "cancelled"].includes(job.status)) actions.push(["retry", "Continue where it stopped"]);
+  if (["failed", "cancelled", "interrupted", "paused"].includes(job.status)) actions.push(["resume", "Resume"]);
   const started = !job.source_url || job.source_path;
-  if (started && ["completed", "failed", "cancelled"].includes(job.status)) actions.push(["edit", "Edit script"]);
+  if (started && ["completed", "failed", "cancelled", "interrupted", "paused"].includes(job.status)) actions.push(["edit", "Edit script"]);
   if (!active && started) actions.push(["rewrite", "Write a new script"]);
   if (!active) actions.push(["delete", "Delete job"]);
   const signature = job.id + actions.map(([name]) => name).join();
   if (root.dataset.signature === signature) return;
   root.dataset.signature = signature;
   root.innerHTML = actions
-    .map(([name, text]) => `<button type="button" class="${name === actions[0][0] && ["approve", "retry", "file"].includes(name) || name === "approve" ? "" : name === "delete" ? "ghost danger" : "ghost"}" data-action="${name}">${text}</button>`).join("");
+    .map(([name, text]) => `<button type="button" class="${name === actions[0][0] && ["approve", "retry", "file", "resume"].includes(name) || name === "approve" ? "" : name === "delete" ? "ghost danger" : "ghost"}" data-action="${name}">${text}</button>`).join("");
   root.querySelectorAll("button").forEach((button) => {
     button.addEventListener("click", () => act(() => jobAction(job.id, button.dataset.action)));
   });
@@ -1028,9 +1075,9 @@ async function jobAction(jobId, action) {
   }
   if (action === "approve" && state.editorJob === jobId) await saveEditor();
   if (action === "rewrite" && !(await ask("Replace the current script with a new one?", { ok: "Replace" }))) return;
-  const paths = { cancel: "cancel", approve: "approve", retry: "retry", rewrite: "retry?new_script=true" };
+  const paths = { cancel: "cancel", pause: "pause", resume: "resume", approve: "approve", retry: "retry", rewrite: "retry?new_script=true" };
   await api(`/api/jobs/${jobId}/${paths[action]}`, { method: "POST" });
-  if (action !== "cancel") {
+  if (action !== "cancel" && action !== "pause") {
     clearOutputs();
     watchJob(jobId);
   }
@@ -1204,6 +1251,15 @@ function paintJob(job) {
   status.textContent = STATUS[job.status] || job.status;
   status.className = `status ${job.status}`;
   document.getElementById("jobMessage").textContent = job.message || "";
+  const detect = document.getElementById("jobDetect");
+  detect.hidden = true;
+  if (job.id) {
+    fetch(`/api/jobs/${job.id}/detect`).then((response) => {
+      if (!response.ok) return;
+      detect.src = `/api/jobs/${job.id}/detect?v=${Math.round(job.updated_at || 0)}`;
+      detect.hidden = false;
+    }).catch(() => {});
+  }
   renderActions(job);
   renderNotes(job);
   const engineHit = [...(job.logs || [])].reverse().find((line) => /engine=/.test(line));

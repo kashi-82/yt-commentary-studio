@@ -27,7 +27,9 @@ from studio.templates import CATEGORIES, TEMPLATES
 from studio.config import settings
 from studio.hardware import system_report
 from studio.cache import cache_size, clear_cache
+from studio.checkpoint import save_studio_settings, studio_settings
 from studio.jobs import JobStateError, store
+from studio.source_frame import detect_source
 from studio.link_import import (
     VIDEO_TYPES,
     LinkError,
@@ -426,11 +428,78 @@ def cancel_job(job_id: str) -> dict:
     return get_job(job_id)
 
 
+@app.post("/api/jobs/{job_id}/pause")
+def pause_job(job_id: str) -> dict:
+    with _job_errors():
+        store.pause(job_id)
+    return get_job(job_id)
+
+
+@app.post("/api/jobs/{job_id}/resume")
+def resume_job(job_id: str) -> dict:
+    with _job_errors():
+        store.resume(job_id)
+    return get_job(job_id)
+
+
 @app.post("/api/jobs/{job_id}/retry")
 def retry_job(job_id: str, new_script: bool = False) -> dict:
     with _job_errors():
         store.retry(job_id, new_script=new_script)
     return get_job(job_id)
+
+
+@app.get("/api/jobs/{job_id}/detect")
+def job_detect_frame(job_id: str):
+    path = settings.jobs_dir / job_id / "source_detect.jpg"
+    if not path.exists():
+        raise HTTPException(404, "No source-frame preview for this job yet.")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.post("/api/source-frame")
+async def source_frame_preview(video: UploadFile = File(...)) -> dict:
+    """A debug frame of the detected footage region and overlay text, before a job starts."""
+    name = Path(video.filename or "source.mp4").name
+    if Path(name).suffix.lower() not in VIDEO_TYPES:
+        raise HTTPException(400, "Choose a video file (mp4, mov, mkv, webm, avi).")
+    folder = settings.data_dir / "previews" / f"frame_{uuid.uuid4().hex[:10]}"
+    folder.mkdir(parents=True, exist_ok=True)
+    source = folder / name
+    try:
+        await _receive(video, source)
+        preview = folder / "source_detect.jpg"
+        detection = detect_source(source, preview)
+        payload = detection.as_dict()
+        payload["preview"] = f"/api/source-frame/{folder.name}.jpg"
+        return payload
+    except HTTPException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise HTTPException(503, f"The source frame could not be checked: {exc}") from exc
+
+
+@app.get("/api/source-frame/{name}")
+def source_frame_image(name: str):
+    safe = Path(name).name
+    folder = safe.removesuffix(".jpg")
+    path = settings.data_dir / "previews" / folder / "source_detect.jpg"
+    if not path.exists():
+        raise HTTPException(404, "Preview not found")
+    return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/api/system/resume-settings")
+def get_resume_settings() -> dict:
+    return studio_settings()
+
+
+@app.put("/api/system/resume-settings")
+def put_resume_settings(payload: dict) -> dict:
+    auto = bool(payload.get("auto_resume", True))
+    return save_studio_settings(auto_resume=auto)
 
 
 @app.post("/api/jobs/{job_id}/source")
