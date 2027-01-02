@@ -192,7 +192,7 @@ class JobStore:
 
     def _idle(self, job_id: str) -> JobRecord:
         job = self._need(job_id)
-        if job.status in ACTIVE:
+        if job.status in ACTIVE or self._running == job_id:
             raise JobStateError("Wait for this job to stop first.")
         return job
 
