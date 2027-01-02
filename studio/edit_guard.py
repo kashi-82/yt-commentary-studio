@@ -9,6 +9,22 @@ class EditRejected(RuntimeError):
     """The edit would repeat, reverse, or overrun the source footage."""
 
 
+MIN_FIT_SPEED = 0.85
+MAX_FIT_SPEED = 1.25
+
+
+def fit_speed(raw_duration: float, footage_duration: float) -> float:
+    """Speed that would make the voice as long as the footage, kept inside natural bounds."""
+    if raw_duration <= 0 or footage_duration <= 0:
+        return 1.0
+    needed = raw_duration / footage_duration
+    return min(max(needed, MIN_FIT_SPEED), MAX_FIT_SPEED)
+
+
+def voice_fits(raw_duration: float, footage_duration: float) -> bool:
+    return raw_duration <= footage_duration * MAX_FIT_SPEED + 0.05
+
+
 def validate_shots(shots: list[EditCue], source_duration: float) -> None:
     """Reject a cut list that reuses, reorders, or runs past the source."""
     previous_end = -0.001

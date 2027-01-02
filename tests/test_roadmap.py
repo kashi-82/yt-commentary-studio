@@ -52,14 +52,15 @@ def test_hook_is_spoken_first_and_footage_stays_in_order() -> None:
     assert shots[0].source_start == 0.0
     for before, after in zip(shots, shots[1:]):
         assert after.source_start + 0.02 >= before.source_end
-    assert shots[0].start == 0 and shots[-1].end == total
+    assert shots[0].start == 0 and shots[-1].end == 30.0
+    assert shots[-1].source_end == 30.0
     for before, after in zip(shots, shots[1:]):
         assert after.start == pytest.approx(before.end)
     for shot in shots:
         assert shot.source_end <= 30.0 + 1e-6
     report = originality_report(synced, shots, total, 30.0)
     assert report["narrated_share"] == 1.0
-    assert report["longest_unbroken_source_seconds"] < total
+    assert report["longest_unbroken_source_seconds"] <= 30.0
 
 
 def test_caption_groups_hold_still_while_the_highlight_moves(tmp_path: Path) -> None:

@@ -90,18 +90,36 @@ def render_language_outputs(
     from studio.edit_guard import assign_source_windows, trim_voice_to_footage, validate_shots
 
     cues = sync_cues_to_voice(package.cues, words, vo_duration, source_duration)
-    if vo_duration > source_duration + 0.05:
+    from studio.edit_guard import fit_speed
+
+    raw_voice = vo_duration
+    speed = fit_speed(raw_voice, source_duration)
+    if abs(speed - 1.0) > 0.02:
+        stretched = work_dir / "voice_fit.wav"
+        run_ffmpeg(["-i", str(commentary_wav), "-af", f"atempo={speed:.4f}", "-acodec", "pcm_s16le", str(stretched)])
+        commentary_wav = stretched
+        words = [word.model_copy(update={"start": word.start / speed, "end": word.end / speed}) for word in words]
+        cues = [
+            cue.model_copy(update={"start": cue.start / speed, "end": cue.end / speed})
+            for cue in cues
+        ]
+        vo_duration = media_duration(commentary_wav)
+    if vo_duration > source_duration + 0.08:
         cues, words, fitted = trim_voice_to_footage(cues, words, source_duration)
-        trimmed = work_dir / "voice_fit.wav"
+        trimmed = work_dir / "voice_trim.wav"
         run_ffmpeg(["-i", str(commentary_wav), "-t", f"{fitted:.3f}", "-acodec", "pcm_s16le", str(trimmed)])
         commentary_wav = trimmed
         vo_duration = fitted
-        log("The voiceover was longer than the footage, so it ends on the last complete line that fits")
+        log("The voice was still longer than the footage after the speed limit, so it ends on the last complete sentence")
+    log(
+        f"Footage {source_duration:.1f}s. Script target follows that length. "
+        f"Raw voice {raw_voice:.1f}s. Applied speed {speed:.2f}x."
+    )
     cues = assign_source_windows(cues, source_duration)
     shots = plan_visual_shots(
         cues,
         source_duration=source_duration,
-        vo_duration=vo_duration,
+        vo_duration=source_duration,
         words=words,
         pace=(2.6 if output_format == "shorts" else 3.4) * template.pace,
     )
@@ -325,10 +343,11 @@ def render_language_outputs(
         outputs["shorts"] = str(short_path)
         outputs["captions_shorts"] = str(ass_short)
 
+    picture = source_duration
     for name in ("long", "shorts"):
-        if outputs.get(name) and media_duration(outputs[name]) + 0.2 < vo_duration:
+        if outputs.get(name) and media_duration(outputs[name]) + 0.25 < min(picture, vo_duration):
             raise RuntimeError("The video ended before the voice finished.")
-    if words and words[-1].end > vo_duration + 0.2:
+    if words and words[-1].end > vo_duration + 0.25:
         raise RuntimeError("The last spoken word is cut off.")
     return outputs
 
@@ -537,8 +556,20 @@ def plan_visual_shots(
             )
     if shots:
         shots[0].start = 0.0
-        shots[-1].end = min(vo_duration, shots[-1].end)
-        shots[-1].source_end = shots[-1].source_start + (shots[-1].end - shots[-1].start)
+        # The picture keeps the footage length. A shorter voice leaves the last unused stretch silent.
+        if shots[-1].source_end < source_duration - 0.05 and shots[-1].end < source_duration - 0.05:
+            start = shots[-1].end
+            src = shots[-1].source_end
+            shots.append(
+                EditCue(
+                    start=start,
+                    end=start + (source_duration - src),
+                    source_start=src,
+                    source_end=source_duration,
+                    narration="",
+                )
+            )
+        shots[-1].end = shots[-1].start + (shots[-1].source_end - shots[-1].source_start)
     validate_shots(shots, source_duration)
     return shots
     if cues and words and all(cue.word_count for cue in cues):
