@@ -451,7 +451,9 @@ def retry_job(job_id: str, new_script: bool = False) -> dict:
 
 @app.get("/api/jobs/{job_id}/detect")
 def job_detect_frame(job_id: str):
-    path = settings.jobs_dir / job_id / "source_detect.jpg"
+    from studio.projects import work_dir
+
+    path = work_dir(job_id) / "source_detect.jpg"
     if not path.exists():
         raise HTTPException(404, "No source-frame preview for this job yet.")
     return FileResponse(path, media_type="image/jpeg")
@@ -488,6 +490,105 @@ def source_frame_image(name: str):
     if not path.exists():
         raise HTTPException(404, "Preview not found")
     return FileResponse(path, media_type="image/jpeg")
+
+
+@app.get("/api/system/export-settings")
+def get_export_settings() -> dict:
+    from studio.projects import destination_root
+
+    try:
+        root = destination_root()
+    except ValueError:
+        root = settings.export_dir
+    return {"export_root": str(root)}
+
+
+@app.put("/api/system/export-settings")
+def put_export_settings(payload: dict) -> dict:
+    from studio.projects import remember_destination
+
+    try:
+        root = remember_destination(str(payload.get("export_root") or ""))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"export_root": str(root)}
+
+
+@app.post("/api/system/pick-folder")
+def pick_export_folder() -> dict:
+    from studio.projects import pick_folder, remember_destination
+
+    chosen = pick_folder()
+    if not chosen:
+        return {"export_root": "", "picked": False}
+    try:
+        root = remember_destination(chosen)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"export_root": str(root), "picked": True}
+
+
+@app.post("/api/jobs/{job_id}/open-folder")
+def open_job_folder(job_id: str) -> dict:
+    from studio.projects import export_root, open_folder
+
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    folder = Path(job.project_dir) if job.project_dir else export_root(job_id)
+    try:
+        open_folder(folder)
+    except OSError:
+        pass
+    return {"ok": True, "path": str(folder)}
+
+
+@app.get("/api/jobs/{job_id}/metadata")
+def job_metadata(job_id: str) -> dict:
+    from studio.projects import export_root
+    from studio.upload_meta import load_metadata
+
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    root = Path(job.project_dir) if job.project_dir else export_root(job_id)
+    found = {}
+    for language in job.options.languages:
+        found[language] = load_metadata(root / language) or (job.outputs.get("languages") or {}).get(language, {}).get("upload")
+    return {"metadata": found, "folder": str(root)}
+
+
+@app.put("/api/jobs/{job_id}/metadata/{language}")
+def edit_job_metadata(job_id: str, language: str, payload: dict) -> dict:
+    from studio.pipeline import load_script
+    from studio.projects import export_root
+    from studio.upload_meta import write_metadata
+
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    package = load_script(job_id, language)
+    if not package:
+        raise HTTPException(404, "There is no script for this language yet.")
+    root = Path(job.project_dir) if job.project_dir else export_root(job_id)
+    saved = write_metadata(root / language, package, job.options.output_format, payload)
+    return saved
+
+
+@app.post("/api/jobs/{job_id}/metadata/{language}/regenerate")
+def regenerate_job_metadata(job_id: str, language: str) -> dict:
+    from studio.pipeline import load_script
+    from studio.projects import export_root
+    from studio.upload_meta import write_metadata
+
+    job = store.get(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+    package = load_script(job_id, language)
+    if not package:
+        raise HTTPException(404, "There is no script for this language yet.")
+    root = Path(job.project_dir) if job.project_dir else export_root(job_id)
+    return write_metadata(root / language, package, job.options.output_format)
 
 
 @app.get("/api/system/resume-settings")
@@ -609,7 +710,11 @@ def delete_cache() -> dict:
 @app.get("/media/{job_id}/{language}/{name}")
 def media(job_id: str, language: str, name: str):
     safe_name = Path(name).name
-    path = settings.export_dir / job_id / language / safe_name
+    from studio.projects import export_root
+
+    path = export_root(job_id) / language / safe_name
+    if not path.exists():
+        path = settings.export_dir / job_id / language / safe_name
     if not path.exists():
         raise HTTPException(404, "Export not found")
     return FileResponse(path)

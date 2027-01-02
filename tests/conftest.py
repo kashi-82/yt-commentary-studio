@@ -30,6 +30,7 @@ def _own_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Mon
     # The large models of this PC would make every result depend on them.
     monkeypatch.setattr(settings, "big_models_dir", root / "big_models")
     monkeypatch.setattr(variety, "_file", lambda: root / "variety.json")
+    monkeypatch.setattr("studio.checkpoint.settings_path", lambda: root / "studio_settings.json")
 
 
 @pytest.fixture()

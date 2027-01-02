@@ -102,6 +102,7 @@ async function boot() {
   bindUpdateButton();
   bindCookieSetting();
   bindResumeSetting();
+  bindExportSetting();
   bindSourceCheck();
   bindPresets();
   await loadPresets();
@@ -518,6 +519,27 @@ function setSourceMode(mode) {
   renderSummary();
 }
 
+function bindExportSetting() {
+  const field = document.getElementById("exportRoot");
+  if (!field) return;
+  api("/api/system/export-settings").then((data) => { field.value = data.export_root || ""; }).catch(() => {});
+  document.getElementById("saveExport").addEventListener("click", () => act(async () => {
+    const saved = await api("/api/system/export-settings", { method: "PUT", json: { export_root: field.value.trim() } });
+    field.value = saved.export_root;
+    notify("Project folder saved.");
+  }));
+  document.getElementById("browseExport").addEventListener("click", () => act(async () => {
+    const picked = await api("/api/system/pick-folder", { method: "POST" });
+    if (picked.picked) {
+      field.value = picked.export_root;
+      notify("Project folder saved.");
+    } else {
+      field.focus();
+      notify("Type the folder path and press Save folder.");
+    }
+  }));
+}
+
 function bindResumeSetting() {
   const box = document.getElementById("autoResume");
   if (!box) return;
@@ -898,6 +920,7 @@ function readOptions() {
     credit: document.getElementById("credit").value.trim(),
     watermark: document.getElementById("watermark").value.trim(),
     voice_note: document.getElementById("voiceNote").checked,
+    export_folder: document.getElementById("jobExport").value.trim(),
     brief: {
       channel_notes: document.getElementById("channelNotes").value.trim(),
       banned_phrases: splitClean(document.getElementById("bannedPhrases").value, "\n"),
@@ -1052,6 +1075,7 @@ function renderActions(job) {
   const started = !job.source_url || job.source_path;
   if (started && ["completed", "failed", "cancelled", "interrupted", "paused"].includes(job.status)) actions.push(["edit", "Edit script"]);
   if (!active && started) actions.push(["rewrite", "Write a new script"]);
+  if (job.project_dir || job.status === "completed") actions.push(["folder", "Open folder"]);
   if (!active) actions.push(["delete", "Delete job"]);
   const signature = job.id + actions.map(([name]) => name).join();
   if (root.dataset.signature === signature) return;
@@ -1064,6 +1088,11 @@ function renderActions(job) {
 }
 
 async function jobAction(jobId, action) {
+  if (action === "folder") {
+    const opened = await api(`/api/jobs/${jobId}/open-folder`, { method: "POST" });
+    notify(opened.path || "Folder opened");
+    return;
+  }
   if (action === "edit") return openEditor(jobId);
   if (action === "file") return useFile(jobId);
   if (action === "delete") {
@@ -1335,12 +1364,60 @@ function paintOutputs(job) {
         <p class="meta">${escapeHtml(languageName(lang))}</p>
         <p class="meta" dir="auto">${escapeHtml(item.description || "")}</p>
         <p class="meta">Tags: ${tags}</p>
+        ${uploadBlock(job.id, lang, item.upload)}
         ${uploadCheck(item)}
-        <p class="path">${escapeHtml(exportFolder(item))}</p>
+        <p class="path">${escapeHtml(job.project_dir || exportFolder(item))}</p>
       </article>
     `;
   }).join("");
   root.insertAdjacentHTML("beforeend", html);
+  root.querySelectorAll("[data-copy]").forEach((button) => {
+    button.addEventListener("click", () => act(async () => {
+      const block = button.closest(".upload-meta");
+      const text = [...block.querySelectorAll("textarea, input")].map((field) => field.value.trim()).filter(Boolean).join("\n\n");
+      await navigator.clipboard.writeText(text);
+      notify("Copied.");
+    }));
+  });
+  root.querySelectorAll("[data-save-meta]").forEach((button) => {
+    button.addEventListener("click", () => act(() => saveUpload(job.id, button.dataset.saveMeta, button.closest("article"))));
+  });
+  root.querySelectorAll("[data-regen-meta]").forEach((button) => {
+    button.addEventListener("click", () => act(async () => {
+      await api(`/api/jobs/${job.id}/metadata/${button.dataset.regenMeta}/regenerate`, { method: "POST" });
+      const fresh = await api(`/api/jobs/${job.id}`);
+      paintOutputs(fresh);
+    }));
+  });
+}
+
+function uploadBlock(jobId, lang, upload) {
+  if (!upload) return "";
+  const shorts = upload.shorts ? `<label>Shorts caption<textarea data-shorts-caption dir="auto">${escapeHtml(upload.shorts.caption || "")}</textarea></label>` : "";
+  const long = upload.long ? `<label>Long title<input data-long-title value="${escapeHtml(upload.long.title || "")}" /></label>
+    <label>Long description<textarea data-long-description dir="auto">${escapeHtml(upload.long.description || "")}</textarea></label>
+    <label>Long tags<input data-long-tags value="${escapeHtml(upload.long.tags || "")}" /></label>` : "";
+  return `<div class="upload-meta"><h4>Upload text</h4>${shorts}${long}
+    <div class="job-actions">
+      <button type="button" class="ghost" data-copy>Copy</button>
+      <button type="button" class="ghost" data-save-meta="${escapeHtml(lang)}">Save text</button>
+      <button type="button" class="ghost" data-regen-meta="${escapeHtml(lang)}">Regenerate</button>
+    </div></div>`;
+}
+
+async function saveUpload(jobId, lang, card) {
+  const payload = { language: lang };
+  const caption = card.querySelector("[data-shorts-caption]");
+  if (caption) payload.shorts = { caption: caption.value, hashtags: (caption.value.match(/#[^\s#]+/g) || []) };
+  const title = card.querySelector("[data-long-title]");
+  if (title) payload.long = {
+    title: title.value,
+    description: card.querySelector("[data-long-description]").value,
+    tags: card.querySelector("[data-long-tags]").value,
+    hashtags: [],
+  };
+  await api(`/api/jobs/${jobId}/metadata/${lang}`, { method: "PUT", json: payload });
+  notify("Upload text saved.");
 }
 
 boot();

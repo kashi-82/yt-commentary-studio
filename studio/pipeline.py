@@ -99,7 +99,9 @@ class _Run:
 
 
 def script_path(job_id: str, language: str) -> Path:
-    return settings.jobs_dir / job_id / language / "script.json"
+    from studio.projects import work_dir
+
+    return work_dir(job_id) / language / "script.json"
 
 
 def load_script(job_id: str, language: str) -> ScriptPackage | None:
@@ -134,13 +136,27 @@ def run_job(job: JobRecord, progress: ProgressFn) -> dict:
 
 def _run_steps(run: _Run) -> dict:
     job, options = run.job, run.job.options
-    work = settings.jobs_dir / job.id
-    work.mkdir(parents=True, exist_ok=True)
+    from studio.projects import export_root as project_export
+    from studio.projects import rename_project, work_dir
+
+    work = work_dir(job.id, job.project_dir)
     source = _source(run)
+    if job.project_dir and job.source_name:
+        renamed = rename_project(Path(job.project_dir), job.id, job.source_name, job.created_at)
+        job.project_dir = str(renamed)
+        work = work_dir(job.id, job.project_dir)
+        record = settings.jobs_dir / f"{job.id}.json"
+        if record.exists():
+            try:
+                saved = json.loads(record.read_text(encoding="utf-8"))
+                saved["project_dir"] = job.project_dir
+                saved["source_name"] = job.source_name
+                cache.write_atomic(record, json.dumps(saved, indent=2, ensure_ascii=False))
+            except (OSError, ValueError):
+                pass
     checkpoint.mark(job.id, "download", path=str(source), name=job.source_name)
     source = _only_footage(run, source, work)
-    export_root = settings.export_dir / job.id
-    export_root.mkdir(parents=True, exist_ok=True)
+    export_root = project_export(job.id, job.project_dir)
     languages = options.languages or ["en"]
 
     if options.vary:
@@ -523,6 +539,9 @@ def _produce(
         run.log(f"The {language} video is already rendered")
         source = _without_old_captions(run, source)
         _thumbnails(run, source, analysis, package, export_dir, finished)
+        from studio.upload_meta import load_metadata, write_metadata
+
+        finished["upload"] = load_metadata(export_dir) or write_metadata(export_dir, package, options.output_format)
         cache.write_atomic(done_file, json.dumps({"key": key, "outputs": finished}, ensure_ascii=False))
         return finished
 
@@ -623,6 +642,11 @@ def _produce(
         voice=synth.voice,
         duration=duration,
     )
+    from studio.upload_meta import load_metadata, write_metadata
+
+    saved_meta = load_metadata(export_dir)
+    upload = saved_meta or write_metadata(export_dir, package, options.output_format)
+    rendered["upload"] = upload
     cache.write_atomic(done_file, json.dumps({"key": "" if run.repair_failed else key, "outputs": rendered}, ensure_ascii=False))
     checkpoint.mark(run.job.id, f"render:{language}", outputs=rendered)
     return rendered

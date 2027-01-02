@@ -205,6 +205,8 @@ class JobOptions(BaseModel):
     credit: str = Field(default="", max_length=60)
     watermark: str = Field(default="", max_length=30)
     voice_note: bool = False
+    # Empty uses the remembered project destination.
+    export_folder: str = Field(default="", max_length=400)
     brief: ScriptBrief = Field(default_factory=ScriptBrief)
 
     @field_validator("languages")
@@ -237,6 +239,8 @@ class JobRecord(BaseModel):
     timings: dict[str, float] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     approved: bool = False
+    # Readable project folder. Empty on jobs made before project folders existed.
+    project_dir: str = ""
 
 
 class ChannelPreset(BaseModel):

@@ -36,6 +36,14 @@
     <p id="revisionLabel">Checking version…</p>
     <details id="updateChanges" hidden open><summary>What is new</summary><ul></ul></details>
     <label class="switch"><input type="checkbox" id="autoResume" checked /><span>Resume interrupted jobs<small>After a shutdown or crash, continue from the last finished step</small></span></label>
+    <label class="cookie-setting">Project folder
+      <input type="text" id="exportRoot" placeholder="Folder for finished projects" />
+    </label>
+    <div class="job-actions">
+      <button type="button" class="ghost" id="browseExport">Browse</button>
+      <button type="button" class="ghost" id="saveExport">Save folder</button>
+    </div>
+    <p class="hint">Each new project gets its own folder here, named with the date and the video title.</p>
     <label class="cookie-setting">YouTube cookies
       <select id="cookieBrowser">
         <option value="auto">Use this PC's browser only if needed</option>
@@ -116,6 +124,9 @@
           </div>
         </section>
 
+        <label>Project folder for this video, optional
+          <input type="text" id="jobExport" placeholder="Leave empty to use the saved project folder" />
+        </label>
         <div class="render-bar">
           <p id="renderSummary"></p>
           <button type="submit" id="submitBtn">Render video</button>

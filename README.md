@@ -29,6 +29,8 @@ This Phase 1 MVP is built for:
 - **Batch:** drop several videos at once. They render one after another.
 - **Review:** tick *Let me review the script* to stop before recording. Edit any line, pick a hook, then approve.
 - **Edit later:** change a line in a finished job and render again. Only the changed line is recorded.
+- **Project folders:** each new job gets its own folder named with the date and the video title. Choose the main folder in System, or type a folder for one video. *Open folder* opens it. Older jobs keep their old export folders.
+- **Upload text:** each finished language gets a Shorts caption with hashtags and, for long-form, a title, description, hashtags and tags. They are written from the script on this PC. Copy, edit or regenerate them in the job.
 - **Pause, cancel and resume:** *Pause* stops the job and keeps finished downloads, analysis, script lines, recorded voice lines and rendered clips. *Resume* continues from there. If the PC shuts down or the studio closes mid-job, the job shows as interrupted. *Resume interrupted jobs* in System is on by default, so those jobs continue by themselves after the studio starts again. Partial files are ignored until they are renamed into place.
 - **Presets:** save the options, voices, channel notes, banned phrases, and example scripts of each channel.
 - **Editing template:** 21 looks in four categories (Movie Explainer, Commentary, Documentary, Tutorial). Each sets the pace, zooms, transitions, color, frame, headline and captions together, with a playing sample. *Auto* picks one from the footage and the commentary style, and avoids the ones used last. Captions and highlight color can still be changed after picking a template.
